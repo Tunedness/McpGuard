@@ -1,5 +1,6 @@
 import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
+import { hostHeaderValidationResponse } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type FetchHandler, type HttpEndpoint, startHttpEndpoint } from './node-http.js';
 
@@ -140,19 +141,124 @@ describe('node-http', () => {
     expect(errors.map((error) => error.message)).toEqual(['boom']);
   });
 
-  it('answers 400 to a target that is not origin-form and to a Host it cannot build a URL from', async () => {
+  it('answers 400 to a target that is not origin-form', async () => {
     await serve(async () => new Response('ok'));
     const port = endpoint?.port ?? 0;
-    const absolute = await raw(
+    for (const target of ['http://evil.example/x', '*']) {
+      const answer = await raw(
+        port,
+        `GET ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`,
+      );
+      expect(answer, target).toMatch(/^HTTP\/1\.1 400/);
+    }
+  });
+
+  it('keeps a `//host` target a path: the authority never moves', async () => {
+    const seen: string[] = [];
+    await serve(async (request) => {
+      seen.push(request.url);
+      return new Response('ok');
+    });
+    const port = endpoint?.port ?? 0;
+    const answer = await raw(
       port,
-      'GET http://evil.example/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+      'GET //evil.example/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
     );
-    expect(absolute).toMatch(/^HTTP\/1\.1 400/);
-    const badHost = await raw(
-      port,
-      'GET /x HTTP/1.1\r\nHost: bad host/with spaces\r\nConnection: close\r\n\r\n',
-    );
-    expect(badHost).toMatch(/^HTTP\/1\.1 400/);
+    expect(answer).toMatch(/^HTTP\/1\.1 200/);
+    expect(seen).toEqual([`http://127.0.0.1:${port}//evil.example/x`]);
+  });
+
+  describe('the request URL is not built from Host', () => {
+    // The shape of the gateway's front door: validate `Host`, then route on the
+    // path of the URL the bridge built.
+    const routed: string[] = [];
+    const allowedHosts = ['127.0.0.1'];
+    const route: FetchHandler = async (request) => {
+      const refusal = hostHeaderValidationResponse(request, allowedHosts);
+      if (refusal !== undefined) return refusal;
+      const { pathname } = new URL(request.url);
+      routed.push(pathname);
+      return new Response(`routed ${pathname}`);
+    };
+
+    it.each([
+      ['a path and a fragment', (port: number) => `127.0.0.1:${port}/mcp/b#`],
+      ['a path', (port: number) => `127.0.0.1:${port}/mcp/b`],
+      ['a query', (port: number) => `127.0.0.1:${port}?/mcp/b`],
+      ['userinfo', (port: number) => `x@127.0.0.1:${port}`],
+    ])('routes on the request target when Host carries %s', async (_name, hostFor) => {
+      routed.length = 0;
+      await serve(route);
+      const port = endpoint?.port ?? 0;
+      const answer = await raw(
+        port,
+        `GET /mcp/a HTTP/1.1\r\nHost: ${hostFor(port)}\r\nConnection: close\r\n\r\n`,
+      );
+      // Unconditional: the SDK validator reads only the hostname out of these, so
+      // they reach the handler; if it ever starts refusing them, this fails on
+      // purpose rather than going vacuous.
+      expect(answer).toMatch(/^HTTP\/1\.1 200/);
+      expect(answer).toContain('routed /mcp/a');
+      expect(routed).toEqual(['/mcp/a']);
+    });
+
+    it('hands the handler the Host header verbatim', async () => {
+      let host: string | null = null;
+      await serve(async (request) => {
+        host = request.headers.get('host');
+        return new Response('ok');
+      });
+      const port = endpoint?.port ?? 0;
+      await raw(
+        port,
+        `GET /x HTTP/1.1\r\nHost: 127.0.0.1:${port}/mcp/b#\r\nConnection: close\r\n\r\n`,
+      );
+      expect(host).toBe(`127.0.0.1:${port}/mcp/b#`);
+    });
+
+    it('still refuses a Host that is not allowed, and one it cannot parse', async () => {
+      routed.length = 0;
+      await serve(route);
+      const port = endpoint?.port ?? 0;
+      const foreign = await raw(
+        port,
+        'GET /mcp/a HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n',
+      );
+      expect(foreign).toMatch(/^HTTP\/1\.1 403/);
+      const unparsable = await raw(
+        port,
+        'GET /mcp/a HTTP/1.1\r\nHost: bad host/with spaces\r\nConnection: close\r\n\r\n',
+      );
+      // The SDK answers every refusal 403, `invalid_host_header` included; a 400
+      // here would be the transport rejecting it again.
+      expect(unparsable).toMatch(/^HTTP\/1\.1 403/);
+      expect(routed).toEqual([]);
+    });
+  });
+
+  it('serves a gateway bound to ::1, where an unbracketed authority would not parse', async (context) => {
+    const seen: string[] = [];
+    try {
+      endpoint = await startHttpEndpoint({
+        handler: async (request) => {
+          seen.push(request.url);
+          return new Response('v6 ok');
+        },
+        host: '::1',
+        port: 0,
+      });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EADDRNOTAVAIL' || code === 'EAFNOSUPPORT') {
+        return context.skip(`no IPv6 loopback in this environment (${code})`);
+      }
+      throw error;
+    }
+    const port = endpoint.port;
+    const response = await fetch(`http://[::1]:${port}/mcp/a?x=1`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('v6 ok');
+    expect(seen).toEqual([`http://[::1]:${port}/mcp/a?x=1`]);
   });
 
   it('streams a response as it is produced', async () => {

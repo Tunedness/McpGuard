@@ -20,6 +20,10 @@
  *   per-request stream is the cancellation signal.
  * - **A handler that throws still answers.** `500`, one diagnostic, no hung
  *   socket. A request line the `Request` constructor rejects is a `400`.
+ * - **The URL is not built from `Host`.** The authority is the address the
+ *   socket is bound to, so a `Host` that carries a path or a fragment cannot
+ *   move the routed path. `Host` stays among the headers, verbatim, for the
+ *   handler to validate.
  * - **The peer's address comes from the socket.** `X-Forwarded-For` is not
  *   consulted: any caller could write it.
  *
@@ -63,6 +67,17 @@ export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_INFLIGHT = 256;
 
 const BODILESS = new Set(['GET', 'HEAD']);
+
+/**
+ * The authority a request URL is built on: where the socket is bound, never
+ * what the peer wrote in `Host`. An IPv6 address is bracketed (`[::1]:3000`;
+ * `http://::1:3000/` does not parse) and loses a zone id, which a URL cannot
+ * carry and which names an interface rather than a host.
+ */
+function authorityOf(address: string, port: number): string {
+  const bare = address.split('%', 1)[0] as string;
+  return `${bare.includes(':') ? `[${bare}]` : bare}:${port}`;
+}
 
 class BodyTooLarge extends Error {
   constructor(readonly limit: number) {
@@ -143,6 +158,9 @@ export async function startHttpEndpoint(options: HttpEndpointOptions): Promise<H
     options.onError?.(error instanceof Error ? error : new Error(String(error)));
   };
   let inflight = 0;
+  // Known once the socket is listening (`port: 0` is only resolved then); no
+  // request can arrive before that.
+  let authority = '';
 
   const serveOne = async (node: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (inflight >= maxInflight) {
@@ -220,15 +238,19 @@ export async function startHttpEndpoint(options: HttpEndpointOptions): Promise<H
 
     let request: Request;
     try {
-      const authority = node.headers.host ?? `${options.host}:${options.port}`;
-      request = new Request(`http://${authority}${target}`, {
+      // Concatenated, not resolved against a base: a `//host/x` target resolved
+      // would swap the authority, glued on it stays a path. The target is
+      // origin-form (it starts with `/`, checked above), so it cannot reach the
+      // authority either way.
+      const url = `http://${authority}${target}`;
+      request = new Request(url, {
         method,
         headers: headersOf(node),
         signal: aborted.signal,
         ...(body !== undefined && body.byteLength > 0 ? { body } : undefined),
       });
     } catch {
-      // A `Host` or a method the Fetch constructor will not take.
+      // A target or a method the Fetch constructor will not take.
       await sendResponse(
         response,
         jsonRpcError(400, GATEWAY_ERROR.invalidRequest, 'Malformed request'),
@@ -273,6 +295,7 @@ export async function startHttpEndpoint(options: HttpEndpointOptions): Promise<H
   });
 
   const bound = server.address() as AddressInfo;
+  authority = authorityOf(bound.address, bound.port);
 
   return {
     port: bound.port,
