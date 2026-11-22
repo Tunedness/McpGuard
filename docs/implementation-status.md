@@ -17,6 +17,10 @@ notu, çünkü gateway'in kendi changeset'i yoktu). Hepsi `minor`; `npm run vers
 fazda yapılmadı. 0.1.0 hiç yayımlanmadı; onu anlatan baseline changeset'i 0.1.0 girdisi olarak
 CHANGELOG'da duruyor, 0.1.1 girdisi Faz 14, 15, 25, 26 düzeltmelerini ve yeniden adlandırmayı anlatıyor.
 
+**Faz 29 (audit zinciri süreçler arasında sürer) bitti:** `wrap` ve `serve` açılışta log'un son kaydından devam
+eder; devam ettirilemeyen son satırda `EXIT.integrity` ile durur (bölüm aşağıda). Bu, `.changeset/audit-chain-continuity.md`
+ile `patch` olarak not edildi.
+
 Faz 13, 17 ve 20 yalnız `.ssot` fazlarıydı (ADR-010, ADR-011, ADR-012; kod yok), bu yüzden bu dosyada
 bölümleri yok; kararlar `../.ssot/ADR.md`'de. Faz 24 yalnız doküman: README, paket README'leri, bu dosya
 ve `v0-2-0-p1` changeset'i; koda, teste ve CI'a dokunmadı.
@@ -1644,3 +1648,50 @@ telemetri kapalıysa yalnız stderr.
 - Mevcut açık (bu fazın değil): `OtlpTelemetrySink` yalnız 32 kayıt dolunca flush ediyor; zamanlayıcı ya da
   kapanışta flush yok. Düşük hacimde olaylar collector'a uzun süre ulaşmayabilir.
 - Unix soket testi, soket bağlamaya izin vermeyen bir ortamda (kilitli sandbox, `EPERM`) açıkça atlanır.
+
+---
+
+## Faz 29 — Audit zinciri süreçler arasında sürer (bitti)
+
+`AuditWriter` `resumeFrom` alıyordu ama `wrap` da `serve` de onu geçirmiyordu: her süreç zinciri
+`GENESIS_HASH`'ten yeniden başlatıyor, aynı dosyaya yazan ikinci oturum `audit verify`'ı sahte bir
+"kurcalandı" alarmına düşürüyordu. ADR-004'ün 2026-11-22 eki bunu düzeltir.
+
+```
+packages/cli/src/audit-writer.ts       readChainTail(path): dosyanın son kaydı; AuditWriter'a resumeFrom olarak verilir
+packages/cli/src/commands/wrap.ts      writer kurulumu: resumeFrom: readChainTail(yol)
+packages/cli/src/commands/serve.ts     aynısı
+packages/core/src/audit/chain.ts       recordHashHolds(kayıt): tek kaydın kendi hash'i tutuyor mu (yeni dışa açılan yardımcı)
+```
+
+### Davranış
+
+- **Dosya yok ya da boş:** genesis'ten başlanır (eski davranış). Dosya bu aşamada oluşturulmaz.
+- **Son kayıt sağlam:** `{ seq, head } = { son.seq, son.hash }`; yeni kayıt `seq + 1` ve `prevHash = head` taşır.
+  Checkpoint sayacı devam eden `seq`'e bağlı (`checkpointEvery` dosyadaki kayıt sayısına göre düşer, sürecin
+  kendi sayısına göre değil).
+- **Son satır devam ettirilemiyorsa açılış `EXIT.integrity` (5) ile durur** ve dosyaya dokunmaz: yarım satır
+  (sonunda `\n` yok), JSON olmayan satır, kayıt biçiminde olmayan JSON (`seq` negatif/tam sayı değil, `hash` 64 hex
+  değil), kendi hash'i tutmayan kayıt, boş son satır, 4 MiB'tan uzun son satır. Mesaj `audit verify <yol>` ile
+  incelemeyi ve dosyayı taşıyıp/arşivleyip yeniden başlamayı (yeni log = yeni zincir) söyler. Hata `wrap`/`serve`
+  süreci kurulmadan önce, upstream başlatılmadan ve port açılmadan fırlar; `wrap`'te stdout'a bir şey yazılmaz.
+- Dosya okunamıyorsa (`ENOENT` dışı: izin, dizin vb.) `EXIT.runtime` (70).
+- Okuma dosyanın sonundan 64 KiB'lık parçalarla geri gider; maliyet son satırın boyutudur, dosyanınki değil.
+- Zincir hash'i, kayıt biçimi, `verifyChain`, `checkpointOf` ve `audit verify` değişmedi; eski log'lar geriye uyumlu.
+
+### Doğrulama
+
+Birim: `audit-writer.test.ts` (ardışık oturumlar, sıfır kayıtlı oturum, checkpoint sayacı, yok/boş dosya, son kayıt,
+parça sınırını aşan satır, yarım/JSON olmayan/kayıt olmayan/hash'i tutmayan/boş/aşırı uzun son satır, hepsinde dosya
+baytı değişmez, dosyanın ortasındaki bozukluğu `audit verify`'ın bulması). Süreç düzeyi:
+`commands/audit-continuity-process.test.ts` (gerçek `wrap` ve `serve`, derlenmiş ikili: iki süreç → `audit verify`
+"intact" ve exit 0; yarım son satırla açılış 5 ile durur, dosya baytı aynı).
+
+### Bilinmesi gerekenler
+
+- Yalnız **son kaydın** kendi hash'i doğrulanır; tüm zincirin yürünmesi `audit verify`'ın işidir (büyük dosyada açılışı
+  yavaşlatmamak için). Ortadaki bir bozukluk açılışı durdurmaz, `audit verify` onu bulur.
+- **İki süreç aynı anda** aynı dosyaya yazarsa zincir hâlâ çatallanır: her süreç açılışta gördüğü son kayıttan
+  devam eder ve araya girenleri bilmez. Bu faz süreçler *ardışık* olduğunda sürekliliği kurar; eşzamanlı yazarlar için
+  dosya kilidi yoktur (ayrı audit dosyası kullanılmalı).
+- `recordHashHolds` core'a eklemeli bir dışa açma; hash hesabı `verifyChain`'inkiyle aynı iç fonksiyondur.

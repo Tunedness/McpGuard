@@ -28,6 +28,7 @@ export {
   checkpointOf,
   GENESIS_HASH,
   matchesCheckpoint,
+  recordHashHolds,
   serializeRecord,
   verifyChain,
 } from './audit/index.js';

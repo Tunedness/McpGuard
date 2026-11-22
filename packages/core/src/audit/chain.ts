@@ -29,6 +29,21 @@ function recomputeHash(record: AuditRecord): string {
 }
 
 /**
+ * Whether a record's stored `hash` is the hash of its own fields.
+ *
+ * This checks one record, not a link: a writer re-opening a log uses it on the
+ * last record before continuing the chain from it, and a record that was cut
+ * short, edited or never a record at all answers `false` rather than throwing.
+ */
+export function recordHashHolds(record: AuditRecord): boolean {
+  try {
+    return typeof record.hash === 'string' && digestsEqual(record.hash, recomputeHash(record));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Walks a chain and reports the first break.
  *
  * Three things must hold at every step: the record's own hash recomputes, its

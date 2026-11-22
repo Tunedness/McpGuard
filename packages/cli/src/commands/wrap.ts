@@ -11,7 +11,7 @@
  */
 import { compilePolicy, escapeUnsafeJson } from '@tunedness/mcpguard-core';
 import { eraOf, listAllTools, type WrapHandle, wrapStdioServer } from '@tunedness/mcpguard-proxy';
-import { AuditWriter } from '../audit-writer.js';
+import { AuditWriter, readChainTail } from '../audit-writer.js';
 import { loadPolicy, resolveAgainst } from '../config.js';
 import { CliError, EXIT, messageOf } from '../errors.js';
 import { type CliContext, writeLines } from '../io.js';
@@ -97,9 +97,13 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
             ),
         })
       : NULL_TELEMETRY;
+  const auditPath = resolveAgainst(loaded.dir, loaded.policy.audit.path);
+  // Continue the chain an earlier process left in this file (ADR-004); a log that
+  // cannot be continued stops the start here, before anything is spawned or bound.
   const audit = loaded.policy.audit.enabled
     ? new AuditWriter({
-        path: resolveAgainst(loaded.dir, loaded.policy.audit.path),
+        path: auditPath,
+        resumeFrom: readChainTail(auditPath),
         auditKey:
           loaded.policy.audit.key_env !== undefined
             ? context.env[loaded.policy.audit.key_env]

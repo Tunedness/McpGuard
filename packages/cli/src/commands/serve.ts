@@ -37,7 +37,7 @@ import {
   startHttpEndpoint,
   type UpstreamTarget,
 } from '@tunedness/mcpguard-proxy';
-import { AuditWriter } from '../audit-writer.js';
+import { AuditWriter, readChainTail } from '../audit-writer.js';
 import { loadPolicy, resolveAgainst } from '../config.js';
 import { CliError, EXIT, messageOf } from '../errors.js';
 import { type CliContext, writeLines } from '../io.js';
@@ -314,9 +314,13 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
     reportUnmatchedServer(unmatched, out, telemetry, Date.now, ulid());
   }
 
+  const auditPath = resolveAgainst(loaded.dir, policy.audit.path);
+  // Continue the chain an earlier process left in this file (ADR-004); a log that
+  // cannot be continued stops the start here, before anything is spawned or bound.
   const audit = policy.audit.enabled
     ? new AuditWriter({
-        path: resolveAgainst(loaded.dir, policy.audit.path),
+        path: auditPath,
+        resumeFrom: readChainTail(auditPath),
         auditKey:
           policy.audit.key_env !== undefined ? context.env[policy.audit.key_env] : undefined,
         checkpointEvery: policy.audit.checkpoint_every,
