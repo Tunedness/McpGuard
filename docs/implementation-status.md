@@ -1766,3 +1766,37 @@ sayısı 1598 geçti, 3 atlandı (76 dosya).
 - `serve` kapanışta son checkpoint yazmıyor (`serve.ts` bu fazın `Dokunulmayacak` listesinde); aynı boşluk orada duruyor.
 - Yarıda kesilen bir `tools/call` (drain süresi dolmuş ya da upstream hatasıyla biten) audit'e yazılmıyor; kayıt `runtime.ts`'in yanıt
   yolunda yazılıyor. Bu fazdan önce de böyleydi, ayrı iş.
+
+## Faz 28 — Plan kabul senaryosu: tarball'larla uçtan uca `wrap` + `serve` (bitti)
+
+`npm run e2e:acceptance` (`scripts/e2e-acceptance.mjs`) paketleri `pack:smoke`'la aynı yoldan paketler, boş bir dizine
+`--offline` kurar (cache `npm run pack:warm` ile ısıtılmış olmalı; ağa çıkmaz) ve **kurulu** `mcpguard`'ı gerçek MCP
+sunucularına karşı koşar. Sürücü istemci de kurulu paketlerin bağımlılığındaki SDK'dır; arkadaki sunucular deponun test
+fixture'larıdır (`packages/cli/src/testing/fixtures`). Her adım tek satır `PASS`/`FAIL` basar; bir FAIL'de çıkış kodu 1'dir.
+
+Dört koşum ve her birinde aynı kontroller: `wrap` (kimlik `--identity`), `serve` tek sunucu (legacy ve modern era,
+kimlik bearer token) ve `serve` iki sunucu (`servers.<ad>.upstream`, token):
+
+- (a) iki aile injection içeren araç sonucu `block` olur ve audit'te `inj.*` bulgusuyla `block` kaydı görünür;
+- (b) sonuçtaki TC kimlik no ve e-posta maskelenir; ham değer hiçbir audit kaydında yoktur;
+- (c) `servers.<ad>.roles`: rolü uymayan kimlik reddedilir (`deny`, `servers.<ad>.roles` bulgusu, kimlik basamağı `flag` ya da
+  `token`, `exact: true`), uyan geçer. İki sunuculu koşumda roller çaprazdır (alpha `admin`, beta `reader`);
+- (d) tanımı değişen sunucu halt'a düşer (yalnız o sunucu), eşleşen listeye dönmesi halt'ı kaldırmaz (`steady` manifest'in pin'le eşleştiğini
+  taze bir süreçte `lock --diff`, canlı fixture'ın ona döndüğünü ack dosyası doğrular), `lock --accept` (`--server <ad>`) kaldırır;
+- audit: koşumun bıraktığı zincir `mcpguard audit verify` ile sağlam çıkar (`wrap`'te iki ayrı sürecin yazdığı zincir,
+  Faz 29), bir kaydı değiştirilmiş kopya exit 5 verir.
+
+Yeni fixture `rugpull-server.mjs`: manifest'i dışarıdan, `--control` dizinindeki bir dosyayla `steady` ↔ `pulled` değiştirilebilen
+stdio sunucu. Değişiklik araç çağrısıyla değil dosyayla yapılır, çünkü halt'taki sunucuya araç çağrısı gitmez ve senaryo
+halt'tayken manifest'i eski haline getirmek zorundadır.
+
+Betik başlattığı her süreci (wrap, serve, onların çocukları) FAIL, çökme, zaman aşımı (300 sn) ve SIGINT/SIGTERM dahil her çıkışta
+durdurur; durdurma başladıktan sonra yeni süreç başlatmaz. Fixture'lar pid'lerini kontrol dizinine yazar; zarif kapanıştan sonra
+hâlâ yaşayan varsa SIGKILL'lenir ve `FAIL cleanup` basılır. CI'da `pack:smoke`'tan sonra bir adım olarak koşar.
+
+### Bilinmesi gerekenler
+
+- E-posta tanıyıcısı dokümantasyon alan adlarını (`example.com/org/net`, `.test`, `.invalid`, `.localhost`) bilerek maskelemez;
+  senaryo bu yüzden başka bir alan adı kullanır.
+- `wrap` kimlik başına ayrı süreçtir ve iki süreç aynı audit dosyasına aynı anda yazarsa zincir çatallanır (Faz 29); senaryo
+  `wrap` süreçlerini art arda açar.

@@ -56,6 +56,12 @@ jobs:
       - name: Package smoke test
         run: npm run pack:smoke
 
+      # The four P0 protections (injection, PII, roles, manifest pinning) and the
+      # audit chain, from the same tarballs: the installed `mcpguard` guarding real
+      # MCP servers through `wrap` and `serve`. Offline, from the cache warmed above.
+      - name: Acceptance scenario (wrap and serve, from the tarballs)
+        run: npm run e2e:acceptance
+
   # The GuardPolicy schema is the public contract: people's editors validate
   # against the committed JSON Schema, while the runtime validates against the
   # zod object it is generated from. If those two ever disagree, a policy that
