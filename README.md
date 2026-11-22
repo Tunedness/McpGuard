@@ -28,7 +28,7 @@ document. Reproduce them with `npm run bench:injection`, `npm run bench:latency`
 | Corpus | 700 labelled content items · 300 positive across 12 attack families · 400 negative |
 | Scan latency | **p95 < 20 ms up to 32 KB** in every run; at 1 KB p95 is 0.23 to 0.27 ms. Past 32 KB it depends on the machine, see [Honest caveats](#honest-caveats) |
 | `serve` overhead | gateway-added p95 at 1 KB: 0.5 to 1.9 ms across runs, both protocol eras; the gate is 20 ms |
-| Health recognisers (opt-in) | all six gated recognisers meet their ADR-012 gate on the synthetic corpus (**in-sample**); on the holdout of non-clinical collisions 48 of 48 items were still masked |
+| Health recognisers (opt-in) | all six gated recognisers meet their ADR-012 gate on the synthetic corpus (**in-sample**); on the holdout of non-clinical collisions all 48 items were over-masked: the exclusion lists do not generalise |
 | Determinism | byte-identical verdict on every platform (integer score path, no model) |
 
 ## Quickstart
@@ -87,6 +87,15 @@ node packages/cli/dist/main.js scan a-tool-result.txt
 node packages/cli/dist/main.js audit verify
 ```
 
+The chain continues across runs: `wrap` and `serve` read the last record of an
+existing log when they start and carry on from it, so one log file holds one
+chain however many sessions wrote to it. If that last line cannot be trusted (cut
+off, not JSON, or its own hash does not hold) the start-up stops with exit code 5
+and leaves the file untouched; run `audit verify` on it, then move or archive it
+to begin a new log. Two processes writing **the same file at the same time** fork
+the chain, because there is no file lock: give each concurrent process its own
+`audit.path`.
+
 ## What it does
 
 - **Injection scanning** — a deterministic tier-1 engine over tool results and
@@ -126,18 +135,32 @@ node packages/cli/dist/main.js audit verify
 
 Role mapping needs to know who is calling, and stdio carries no such field. The
 identity is resolved on a ladder, and the audit record and the `security_event`
-say which rung answered and whether it was exact.
+say which rung answered and whether it was exact. `wrap` and `serve` have
+different ladders.
+
+`wrap`:
 
 | Rung | Where it comes from | Exact? |
 | --- | --- | --- |
 | `--identity <name>` (`flag`) | the person who set up the guard | yes |
 | `MCPGUARD_IDENTITY` (`env`) | the person who set up the guard | yes |
-| `clientInfo.name` (`client_info`) | the client's own `initialize`, legacy era only | **no**: a client can call itself anything |
+| `clientInfo.name` (`client_info`) | the client's own `initialize`; only the legacy era has one, the modern era sends none over stdio | **no**: a client can call itself anything |
 | none | | no identity; no roles; the policy's defaults apply |
 
-A caller that no rung names is never promoted to a role. In `serve`, a bearer
-token (`auth.tokens`) is the exact rung. The session id is a different thing: it
-ties records together and is never used as an identity.
+`serve` has no `--identity` option and reads no environment variable:
+
+| Rung | Where it comes from | Exact? |
+| --- | --- | --- |
+| bearer token (`token`) | `auth.tokens`, the SHA-256 of a static token | yes |
+| `clientInfo.name` (`client_info`) | the client's own declaration, read on **every request** in the modern era (from the request's `_meta`) and once per session in the legacy era (at `initialize`) | **no**: a client can call itself anything |
+| none | | no identity; no roles; the policy's defaults apply |
+
+A caller that no rung names is never promoted to a role. The `client_info` rung
+decides: a client that sends `clientInfo.name: "alice"` gets alice's roles, and
+the record only shows it as `exact: false`. So in a `serve` whose `roles` mapping
+has to be trusted, define `auth.tokens`; without them anyone who can reach the
+port can claim any name. The session id is a different thing: it ties records
+together and is never used as an identity.
 
 ```sh
 node packages/cli/dist/main.js wrap --identity alice -- node your-mcp-server.mjs
@@ -162,8 +185,10 @@ The trace rung is strict. A `traceparent` that is not well-formed W3C (a
 zero span id, version `ff`, a non-hex flags field) **no longer names
 a session**: the ladder moves on to the next rung. The telemetry reads the header
 with the same parser, so a session named by a trace id is always a record that
-carries that trace. A malformed `traceparent` is ignored and never raises an error.
-The trace context is for correlation only: no decision reads it and the audit
+carries that trace. Under the default `session.key: auto`, a malformed
+`traceparent` is ignored and never raises an error; with `session.key: traceparent`
+set explicitly, a request whose `traceparent` cannot name a session is refused
+(`InvalidRequest`, "check session.key"). The trace context is for correlation only: no decision reads it and the audit
 record does not hold it.
 
 ## The manifest lock
@@ -237,7 +262,9 @@ policy as `servers.<name>.upstream` (`{ url }` or `{ command, args }`).
 ## Audit checkpoints
 
 `audit.checkpoint_to` sends the audit chain's head out of the process, so a log
-rewritten from the start can be told from the original. `stderr` is the default.
+rewritten from the start can be told from the original. This holds for a chain
+written by one process at a time (see step 7 of the Quickstart for the concurrent
+case). `stderr` is the default.
 `syslog` sends an RFC 5424 line to `audit.syslog.target`, which is **required**
 and has no default:
 
@@ -365,8 +392,8 @@ one collector sees one story.
 - **The latency budget is for the reference workload, and the size where it
   stops depends on the machine.** Tool results are mostly small (corpus median 188
   bytes, 95th percentile 485); at 1 KB p95 was 0.23, 0.24 and 0.27 ms in three runs.
-  `npm run bench:latency` printed `budget holds up to ~32000 bytes` in both runs
-  made while writing this, and the committed `bench/latency/results.md` shows
+  `npm run bench:latency` printed `budget holds up to` a figure between ~32000 and
+  ~64000 bytes depending on the run, and the committed `bench/latency/results.md` shows
   p95 7.7 ms at 32 KB. Above that the runs disagree: p95 at 64 KB was 15.4, 26.9
   and 33.2 ms, and at 128 KB 32.5, 33.8 and 202.4 ms (the 202 ms run also had a
   220 ms outlier at 64 KB, so the machine was noisy). Do not read "p95 < 20 ms" as
