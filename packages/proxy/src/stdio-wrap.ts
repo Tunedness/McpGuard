@@ -23,13 +23,17 @@
  */
 import { accessSync, constants, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { Client, UnsupportedProtocolVersionError } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import {
   CLIENT_CAPABILITIES_META_KEY,
   type ClientCapabilities,
   type Implementation,
+  isJSONRPCErrorResponse,
+  isJSONRPCNotification,
   isJSONRPCRequest,
+  isJSONRPCResultResponse,
   type JSONRPCMessage,
   type MessageExtraInfo,
   ProtocolError,
@@ -43,6 +47,9 @@ import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/s
 import { type Bridge, createBridge, type Gates } from './bridge.js';
 import { assertSameEra, type Era, EraMismatchError, eraOf } from './era.js';
 import { PROXY_VERSION } from './version.js';
+
+/** How long requests still owed a reply are waited for once the client has gone. */
+const DEFAULT_DRAIN_TIMEOUT_MS = 10_000;
 
 /** How `wrap` is configured. */
 export interface WrapOptions {
@@ -58,7 +65,30 @@ export interface WrapOptions {
   readonly onError?: ((error: Error) => void) | undefined;
   /** Where the downstream is served. Defaults to this process's stdio. */
   readonly transport?: Transport | undefined;
+  /**
+   * The stream the downstream is read from when `transport` is not given.
+   * Defaults to this process's stdin. Its end is the client going away.
+   */
+  readonly input?: Readable | undefined;
+  /**
+   * The stream the downstream's frames are written to when `transport` is not
+   * given. Defaults to this process's stdout.
+   */
+  readonly output?: Writable | undefined;
+  /**
+   * How long, once the downstream has gone away, requests still waiting for
+   * their reply are given before the session is closed regardless. Defaults to
+   * 10 seconds; never unbounded.
+   */
+  readonly drainTimeoutMs?: number | undefined;
 }
+
+/** Why a wrap ended. */
+export type WrapEnd =
+  /** The downstream went away: stdin ended, or the transport closed. */
+  | 'client'
+  /** The wrapped server's process or pipe went away on its own. */
+  | 'upstream';
 
 /** A running wrap. */
 export interface WrapHandle {
@@ -70,6 +100,17 @@ export interface WrapHandle {
   current(): Bridge | undefined;
   /** Settles when the downstream connection has ended. */
   readonly closed: Promise<void>;
+  /**
+   * What ended the session, or `undefined` while it is running or when the
+   * caller closed it. A wrap that ended because the wrapped server went away is
+   * a failed run; one that ended because the client did is not.
+   */
+  endedBy(): WrapEnd | undefined;
+  /**
+   * Ends the session and resolves once the upstream child has been stopped: the
+   * downstream is closed, and the child is asked to stop by closing its stdin,
+   * then terminated, then killed, each after a short wait.
+   */
   close(): Promise<void>;
 }
 
@@ -101,6 +142,9 @@ class OpeningObserver implements Transport {
   modernCapabilities: ClientCapabilities | undefined;
   readonly closed: Promise<void>;
   private resolveClosed: () => void = () => {};
+  /** Requests the client has sent and the wire has not yet answered. */
+  private readonly pending = new Set<string>();
+  private idleWaiters: (() => void)[] = [];
 
   constructor(private readonly inner: Transport) {
     this.closed = new Promise((resolve) => {
@@ -130,8 +174,47 @@ class OpeningObserver implements Transport {
     return this.inner.start();
   }
 
-  send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
-    return this.inner.send(message, options);
+  async send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
+    try {
+      await this.inner.send(message, options);
+    } finally {
+      // Answered, or the answer cannot be delivered: either way nothing more is waited for.
+      if (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) {
+        if (message.id !== undefined) this.settle(message.id);
+      }
+    }
+  }
+
+  /**
+   * Resolves when every request the client sent has been answered, or after
+   * `timeoutMs`, whichever is first; the number still unanswered is returned.
+   */
+  async drain(timeoutMs: number): Promise<number> {
+    if (this.pending.size === 0) return 0;
+    let timer: NodeJS.Timeout | undefined;
+    let wake: () => void = () => {};
+    const idle = new Promise<void>((resolve) => {
+      wake = resolve;
+      this.idleWaiters.push(resolve);
+    });
+    await Promise.race([
+      idle,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    this.idleWaiters = this.idleWaiters.filter((waiter) => waiter !== wake);
+    return this.pending.size;
+  }
+
+  private settle(id: string | number): void {
+    this.pending.delete(`${typeof id}:${id}`);
+    if (this.pending.size === 0) {
+      const waiters = this.idleWaiters;
+      this.idleWaiters = [];
+      for (const waiter of waiters) waiter();
+    }
   }
 
   async close(): Promise<void> {
@@ -143,7 +226,16 @@ class OpeningObserver implements Transport {
   }
 
   private observe(message: JSONRPCMessage): void {
+    if (isJSONRPCNotification(message) && message.method === 'notifications/cancelled') {
+      // A cancelled request may never be answered; it is no longer waited for.
+      const params = message.params as { requestId?: unknown } | undefined;
+      if (typeof params?.requestId === 'string' || typeof params?.requestId === 'number') {
+        this.settle(params.requestId);
+      }
+      return;
+    }
     if (!isJSONRPCRequest(message)) return;
+    this.pending.add(`${typeof message.id}:${message.id}`);
     const params = message.params as Record<string, unknown> | undefined;
     if (message.method === 'initialize') {
       this.legacyCapabilities = capabilitiesOf(params?.capabilities);
@@ -226,8 +318,57 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
     reported.add(failure);
     options.onError?.(failure);
   };
-  const observer = new OpeningObserver(options.transport ?? new StdioServerTransport());
+  // The SDK's stdio server transport listens for data and never for the end of
+  // its input, so a client that closes our stdin (how a real MCP client ends a
+  // connection) would leave the session, and the child behind it, running
+  // forever. When the wire is ours, the end of its input is watched here.
+  const input = options.transport === undefined ? (options.input ?? process.stdin) : undefined;
+  const observer = new OpeningObserver(
+    options.transport ?? new StdioServerTransport(input, options.output),
+  );
+  const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   let live: Bridge | undefined;
+  let endedBy: WrapEnd | undefined;
+
+  /**
+   * Every upstream client built, and the one close each gets. A client closes
+   * once and stays closed, and the closing is a promise someone can wait on:
+   * the transport's second `close()` returns at once without waiting for the
+   * first, so the first has to be the one that is kept.
+   */
+  const opened = new Set<Client>();
+  const closings = new Map<Client, Promise<void>>();
+  const closeUpstream = (client: Client): Promise<void> => {
+    let closing = closings.get(client);
+    if (closing === undefined) {
+      closing = client.close().catch(report);
+      closings.set(client, closing);
+    }
+    return closing;
+  };
+
+  /**
+   * Lets answers already owed go out, then closes the downstream. Once: the end
+   * of the input, its `close` that follows it, and the upstream going away can
+   * all ask for this, and the first to ask is the reason and the only run.
+   */
+  let ending: Promise<void> | undefined;
+  const endDownstream = (reason: WrapEnd): Promise<void> => {
+    endedBy ??= reason;
+    ending ??= (async () => {
+      const unanswered = await observer.drain(drainTimeoutMs);
+      if (unanswered > 0) {
+        report(new Error(`closing with ${unanswered} request(s) still unanswered`));
+      }
+      await observer.close();
+    })();
+    return ending;
+  };
+  const onInputEnd = (): void => {
+    endDownstream('client').catch(report);
+  };
+  input?.once('end', onInputEnd);
+  input?.once('close', onInputEnd);
 
   /** Connects the upstream child in `era` and builds the bridge over it. */
   const open = async (era: Era): Promise<Bridge> => {
@@ -268,6 +409,16 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
       throw error;
     }
 
+    opened.add(client);
+    // The wrapped server going away on its own ends the session: a proxy with
+    // nothing behind it only answers every call with an error. Closing it
+    // ourselves goes through `closeUpstream`, which is what tells the two apart.
+    client.onclose = () => {
+      if (closings.has(client)) return;
+      report(new Error('the wrapped server closed its connection; ending the session'));
+      endDownstream('upstream').catch(report);
+    };
+
     const serverInfo = (client.getServerVersion() ?? {
       name: 'wrapped-server',
       version: '0.0.0',
@@ -285,7 +436,7 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
     // probe and discards when the client falls back to `initialize`.
     bridge.server.onclose = () => {
       if (live === bridge) live = undefined;
-      client.close().catch(report);
+      closeUpstream(client).catch(report);
     };
     return bridge;
   };
@@ -313,9 +464,16 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
   return {
     current: () => live,
     closed: observer.closed,
+    endedBy: () => endedBy,
     close: async () => {
+      input?.off('end', onInputEnd);
+      input?.off('close', onInputEnd);
       await connection.close();
       await live?.close();
+      // `connection.close()` returns at once for a connection already closing,
+      // and the upstream closes through the bridge's own `onclose`, which may not
+      // have run yet: close, and wait for, every upstream there ever was.
+      await Promise.all([...opened].map(closeUpstream));
     },
   };
 }

@@ -21,6 +21,9 @@ CHANGELOG'da duruyor, 0.1.1 girdisi Faz 14, 15, 25, 26 düzeltmelerini ve yenide
 eder; devam ettirilemeyen son satırda `EXIT.integrity` ile durur (bölüm aşağıda). Bu, `.changeset/audit-chain-continuity.md`
 ile `patch` olarak not edildi.
 
+**Faz 30 (`wrap` stdin EOF'ta kapanır) bitti:** istemci stdin'i kapatınca `wrap` artık çıkıyor, çocuğu da kapatıyor;
+upstream kendiliğinden ölürse `wrap` de 70 ile çıkıyor (bölüm aşağıda). `.changeset/wrap-stdin-eof.md` ile `patch`.
+
 Faz 13, 17 ve 20 yalnız `.ssot` fazlarıydı (ADR-010, ADR-011, ADR-012; kod yok), bu yüzden bu dosyada
 bölümleri yok; kararlar `../.ssot/ADR.md`'de. Faz 24 yalnız doküman: README, paket README'leri, bu dosya
 ve `v0-2-0-p1` changeset'i; koda, teste ve CI'a dokunmadı.
@@ -1695,3 +1698,71 @@ baytı değişmez, dosyanın ortasındaki bozukluğu `audit verify`'ın bulması
   devam eder ve araya girenleri bilmez. Bu faz süreçler *ardışık* olduğunda sürekliliği kurar; eşzamanlı yazarlar için
   dosya kilidi yoktur (ayrı audit dosyası kullanılmalı).
 - `recordHashHolds` core'a eklemeli bir dışa açma; hash hesabı `verifyChain`'inkiyle aynı iç fonksiyondur.
+
+---
+
+## Faz 30 — `wrap` stdin EOF'ta kapanır (bitti)
+
+`(printf '<mesajlar>') | mcpguard wrap -- node echo-server.mjs` çıkmıyordu: `wrap` ve upstream çocuğu açık kalıyordu.
+Faz 24 ve Faz 29 review'larında iki ayrı ajan gözlemişti.
+
+```
+packages/proxy/src/stdio-wrap.ts                         stdin sonunu izler; bekleyen istekleri boşaltır; upstream'i kapatır ve bekler; upstream ölümünü yakalar
+packages/cli/src/commands/wrap.ts                        çıkış kodu: upstream öldüyse EXIT.runtime, istemci çıktıysa EXIT.ok
+packages/cli/src/commands/wrap-stdin-eof-process.test.ts gerçek süreç, derlenmiş ikili: EOF ve upstream ölümü (yeni)
+.changeset/wrap-stdin-eof.md                             patch notu (yeni)
+```
+
+### Yeniden üretim ve kök neden
+
+İki era'da da yeniden üretildi (`legacy`: `initialize` + `notifications/initialized` + `tools/call`; `modern`:
+`server/discover` + `tools/call`, stdin'i kapat): yanıtlar geliyor, süreç `timeout 10`'a takılıyor (exit 124).
+Kök neden `@modelcontextprotocol/server`'ın `StdioServerTransport`'unda: yalnız stdin'in `data` ve `error`
+olaylarını dinliyor, `end`'i hiç dinlemiyor. stdin kapanınca transport kapanmıyor, `serveStdio` ve bridge
+bundan haberdar olmuyor, `OpeningObserver.closed` hiç çözülmüyor ve `runWrap`'in `await wrap.closed`'ı
+sonsuza bekliyor. Süreci ayakta tutan upstream çocuğunun boruları. Çocuk yoksa (istemci hiçbir şey
+söylemeden stdin'i kapatırsa) olay döngüsü boşalıp Node "unsettled top-level await" ile 13 ile çıkıyordu.
+SDK istemcisiyle sorun görünmüyordu çünkü `close()` çocuğu doğrudan sonlandırır.
+
+### Davranış
+
+- `wrapStdioServer`, kendi stdio taşıyıcısını kurduğunda (`transport` verilmemişse) girdi akışının (`input`,
+  varsayılan `process.stdin`) `end`/`close` olaylarını dinler. Verilen bir `transport`'un kapanışı o transport'un işidir.
+- EOF'ta istemcinin gönderdiği ama henüz yanıtlanmamış istekler `drainTimeoutMs` (varsayılan 10 sn) kadar beklenir;
+  süre dolarsa kaç isteğin yanıtsız kaldığı stderr'e yazılır ve kapanır. `notifications/cancelled` alınan istek beklenenlerden düşer.
+- Kapanış mevcut yolu izler: downstream transport kapanır, bridge'in `onclose`'u upstream `Client`'ı kapatır. SDK'nın
+  stdio istemcisi çocuğun stdin'ini kapatır, 2 sn bekler, `SIGTERM` yollar, 2 sn bekler, `SIGKILL` yollar.
+  `WrapHandle.close()` artık bu kapanışın bitmesini bekler (açılmış her upstream için tek, paylaşılan kapanış sözü):
+  çıkış kodu çocuk durmadan raporlanmaz.
+- `runWrap` EOF'ta `EXIT.ok` ile döner.
+- **Upstream kendiliğinden ölürse:** önceden `wrap` ayakta kalıyordu (ve yalnız stdin biterse, 13 ile çıkıyordu).
+  Şimdi upstream `Client`'ının `onclose`'u, kapanışı biz başlatmadıysak, oturumu sonlandırır: bekleyen yanıtlar boşaltılır,
+  stderr'e `{"event":"error","message":"the wrapped server closed its connection; ending the session"}` yazılır ve `wrap`
+  `EXIT.runtime` (70) ile çıkar. Yeni: `WrapHandle.endedBy()` (`'client' | 'upstream' | undefined`).
+- Audit: kayıtlar eşzamanlı (`appendFileSync`) yazılıyor, kapanışta boşaltılacak tampon yok. `runWrap` oturum biterken
+  (`finally`, `endedBy` ne olursa olsun, `wrap.close()`'dan sonra) zincir başını son checkpoint olarak yayınlar:
+  `{event:'audit_checkpoint', seq: count-1, head}`, `AuditWriter.record`'unkiyle aynı biçim, aynı sink
+  (`audit.checkpoint_to`). Bu süreç hiç kayıt yazmadıysa ya da son kaydı zaten periyodik checkpoint taşıdıysa
+  (`count % checkpoint_every === 0`) yazılmaz. Checkpoint sink'i artık `wrap.ts`'te değişkende tutuluyor (`AuditWriter`
+  ve kapanış aynı örneği kullanır). Önceden `checkpoint_every` dolmadan biten oturum (varsayılan 100) hiç checkpoint
+  yayınlamıyordu: son kayıtların kesilmesi `audit verify` ve dışarıdaki head'le yakalanamıyordu.
+- `StdioServerTransport`'un ve `end`/`close`'un birlikte tetiklediği kapanış tek sefer koşar (`endDownstream` paylaşılan söz).
+
+### Doğrulama
+
+`wrap-stdin-eof-process.test.ts` (12 test; 5'i son checkpoint: varsayılan 100'e varılmadan yayın, `checkpoint_every: 1`'de tekrar
+yok, önceki süreçten devralınan sayımla seq/head dosyanın zincir başı, kayıtsız oturumda yok, UDP syslog dinleyicisine ulaşma)
+ve `proxy/src/stdio-wrap.test.ts` (3 test: yanıtlanmayan istekte sınırlı bekleme ve tek rapor, `notifications/cancelled`'ın
+beklemeyi bitirmesi, bekleyen yokken anında kapanış). Process testi: her era için EOF → exit 0, iki yanıt da gitti, çocuk ölü, `audit verify` "intact";
+her era için EOF'u yok sayan çocuk (preload ile canlı tutulur) zorla durdurulur; sessiz EOF → exit 0 ve çocuk hiç başlamaz;
+her era için upstream ölümü → exit 70, stdin açık kalsa da. Düzeltme geri alındığında 7 testin 7'si kalır. Son kayıtlı test
+sayısı 1598 geçti, 3 atlandı (76 dosya).
+
+### Bilinmesi gerekenler
+
+- `wrap` SIGINT/SIGTERM'e hâlâ varsayılan Node davranışıyla yanıt verir (`onShutdown` bağlı değil): süreç hemen ölür ve
+  çocuk yalnız stdin'inin kapanmasıyla durur; stdin EOF'unu yok sayan bir çocuk sahipsiz kalabilir. Bu faz yalnız stdin EOF'unu ve
+  upstream ölümünü kapsadı.
+- `serve` kapanışta son checkpoint yazmıyor (`serve.ts` bu fazın `Dokunulmayacak` listesinde); aynı boşluk orada duruyor.
+- Yarıda kesilen bir `tools/call` (drain süresi dolmuş ya da upstream hatasıyla biten) audit'e yazılmıyor; kayıt `runtime.ts`'in yanıt
+  yolunda yazılıyor. Bu fazdan önce de böyleydi, ayrı iş.

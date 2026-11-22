@@ -100,32 +100,54 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
   const auditPath = resolveAgainst(loaded.dir, loaded.policy.audit.path);
   // Continue the chain an earlier process left in this file (ADR-004); a log that
   // cannot be continued stops the start here, before anything is spawned or bound.
+  const resumeFrom = loaded.policy.audit.enabled ? readChainTail(auditPath) : undefined;
+  const checkpointSink = loaded.policy.audit.enabled
+    ? checkpointSinkFor(
+        loaded.policy.audit,
+        context.stderr,
+        checkpointFailureReporter({
+          out: (event, detail) =>
+            context.stderr.write(
+              `[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event, session: sessionId, ...detail }))}\n`,
+            ),
+          telemetry,
+          clock: Date.now,
+          sessionId,
+          serverName,
+        }),
+      )
+    : undefined;
   const audit = loaded.policy.audit.enabled
     ? new AuditWriter({
         path: auditPath,
-        resumeFrom: readChainTail(auditPath),
+        resumeFrom,
         auditKey:
           loaded.policy.audit.key_env !== undefined
             ? context.env[loaded.policy.audit.key_env]
             : undefined,
         checkpointEvery: loaded.policy.audit.checkpoint_every,
         // A checkpoint that goes missing is reported on stderr and as a security event.
-        checkpoint: checkpointSinkFor(
-          loaded.policy.audit,
-          context.stderr,
-          checkpointFailureReporter({
-            out: (event, detail) =>
-              context.stderr.write(
-                `[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event, session: sessionId, ...detail }))}\n`,
-              ),
-            telemetry,
-            clock: Date.now,
-            sessionId,
-            serverName,
-          }),
-        ),
+        checkpoint: checkpointSink,
       })
     : undefined;
+  const recordsAtStart = audit?.count ?? 0;
+
+  /**
+   * Publishes the chain head once more as the session ends (ADR-004). The writer
+   * publishes one every `checkpoint_every` records, so a session that ends between
+   * two of them, or before the first, leaves its last records under no published
+   * head, and a log cut back to before them still verifies. Nothing is written when
+   * this process wrote nothing, or when its last record already carried a checkpoint.
+   */
+  const publishFinalCheckpoint = (): void => {
+    if (audit === undefined || checkpointSink === undefined) return;
+    if (audit.count === recordsAtStart) return;
+    if (audit.count % loaded.policy.audit.checkpoint_every === 0) return;
+    // The line the writer itself publishes, so a receiver reads both alike.
+    checkpointSink.write(
+      `[mcpguard] ${JSON.stringify({ event: 'audit_checkpoint', seq: audit.count - 1, head: audit.head })}\n`,
+    );
+  };
 
   if (unmatched !== undefined) {
     reportUnmatchedServer(
@@ -218,15 +240,20 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
           `[mcpguard] ${JSON.stringify({ event: 'error', message: error.message })}\n`,
         ),
     });
-    // Runs until the transport closes (the client goes away or stdin ends).
+    // Runs until the client goes away (stdin ends) or the wrapped server does.
     await wrap.closed;
+    // Returns once the child is stopped, so the exit code is not reported while
+    // the server is still running.
     await wrap.close();
-    return EXIT.ok;
+    // A client that hangs up is the normal end; a server that vanished is not.
+    return wrap.endedBy() === 'upstream' ? EXIT.runtime : EXIT.ok;
   } catch (error) {
     throw new CliError(`wrap failed: ${messageOf(error)}`, {
       exitCode: EXIT.runtime,
       cause: error,
     });
+  } finally {
+    publishFinalCheckpoint();
   }
 }
 
