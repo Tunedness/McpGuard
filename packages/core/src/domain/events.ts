@@ -21,7 +21,8 @@ export type SecurityEventKind =
   | 'server_unmatched'
   | 'scan_degraded'
   | 'audit_checkpoint'
-  | 'judge_unavailable';
+  | 'judge_unavailable'
+  | 'call_interrupted';
 
 /**
  * Which rung of the identity ladder answered (ADR-010, ADR-011).

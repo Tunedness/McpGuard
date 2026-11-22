@@ -26,7 +26,12 @@ export interface AuditFields {
   readonly kind: AuditKind;
   readonly serverName: string;
   readonly toolName: string | undefined;
-  /** The action taken: allow / flag / strip / block / deny. */
+  /**
+   * The action taken: allow / flag / strip / block / deny, or `error` for a
+   * `tools/call` that was let through and never produced an answer (upstream
+   * failure, cancellation, a scan that threw). Plain `string`: older logs and
+   * readers are unaffected by a new value.
+   */
   readonly action: string;
   /** 0–100 injection score, when the scanner produced one. */
   readonly score: number | undefined;

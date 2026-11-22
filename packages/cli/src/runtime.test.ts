@@ -1,3 +1,5 @@
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { ProtocolError, ProtocolErrorCode, Server } from '@modelcontextprotocol/server';
 import {
   compilePolicy,
   hmacSha256,
@@ -6,13 +8,15 @@ import {
   type SecurityEvent,
   verifyChain,
 } from '@tunedness/mcpguard-core';
-import { describe, expect, it } from 'vitest';
+import { createBridge } from '@tunedness/mcpguard-proxy';
+import { afterEach, describe, expect, it } from 'vitest';
 import { AuditWriter } from './audit-writer.js';
 import type { LockState, LockStore } from './lock-file.js';
 import { loadShippedRuleset } from './ruleset.js';
 import {
   buildGates,
   CombinationHistory,
+  interruptionReason,
   MAX_CLIENT_NAME_LENGTH,
   MAX_HISTORY_PER_SESSION,
   MAX_HISTORY_SESSIONS,
@@ -48,6 +52,7 @@ function rig(options: {
   clock?: () => number;
   history?: CombinationHistory;
   onEvent?: (event: string, detail: Record<string, unknown>) => void;
+  append?: (path: string, line: string) => void;
 }): Rig {
   const policy = parsePolicy({ version: 1, ...options.policy });
   const lines: string[] = [];
@@ -57,9 +62,11 @@ function rig(options: {
     auditKey: AUDIT_KEY,
     checkpointEvery: 1000,
     checkpoint: undefined,
-    append: (_path, line) => {
-      lines.push(line);
-    },
+    append:
+      options.append ??
+      ((_path, line) => {
+        lines.push(line);
+      }),
   });
   const gates = buildGates({
     policy,
@@ -144,6 +151,377 @@ describe('audit fingerprint', () => {
     await gates.onCall(callRequest, textResult(RAW));
     await gates.onCall(callRequest, textResult('clean'));
 
+    expect(verifyChain(records() as never).ok).toBe(true);
+  });
+});
+
+describe('a tools/call that never gets an answer', () => {
+  const failing = (error: unknown) => async (): Promise<never> => {
+    throw error;
+  };
+  const coded = (name: string, code: string | number, message: string, data?: unknown): Error =>
+    Object.assign(new Error(message), { name, code, data });
+  const abort = (): Error =>
+    Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+
+  const cases: Array<[string, () => Error, string]> = [
+    [
+      'the upstream answers with a JSON-RPC error',
+      () => coded('ProtocolError', -32603, 'boom for 10000000146'),
+      'upstream_error',
+    ],
+    [
+      'the connection to the upstream drops',
+      () => coded('SdkError', 'CONNECTION_CLOSED', 'Connection closed'),
+      'connection_closed',
+    ],
+    // What the SDK rejects with when the caller's `notifications/cancelled`
+    // aborts the forwarded request: the timeout code, and no data (see below).
+    [
+      'the caller cancels, as the SDK reports it',
+      () => coded('SdkError', 'REQUEST_TIMEOUT', 'undefined'),
+      'cancelled',
+    ],
+    ['a request is aborted with an AbortError', abort, 'cancelled'],
+    [
+      'the upstream takes too long',
+      () => coded('SdkError', 'REQUEST_TIMEOUT', 'Request timed out', { timeout: 60_000 }),
+      'timeout',
+    ],
+    [
+      'the total timeout is exceeded',
+      () =>
+        coded('SdkError', 'REQUEST_TIMEOUT', 'Maximum total timeout exceeded', {
+          maxTotalTimeout: 1,
+          totalElapsed: 2,
+        }),
+      'timeout',
+    ],
+    ['the forward fails for any other reason', () => new Error('socket hang up'), 'forward_failed'],
+  ];
+
+  it.each(cases)(
+    'writes one complete tool_call record when %s, and rethrows the error',
+    async (_name, make, reason) => {
+      const error = make();
+      const { gates, records, events } = rig({});
+
+      await expect(gates.onCall(callRequest, failing(error))).rejects.toBe(error);
+
+      const all = records();
+      expect(all).toHaveLength(1);
+      const [record] = all;
+      expect(record).toMatchObject({
+        kind: 'tool_call',
+        toolName: 'echo',
+        serverName: 'echo',
+        sessionId: '01TESTSESSION',
+        action: 'error',
+        findings: [`call.${reason}`],
+        piiKinds: [],
+        maskedContent: JSON.stringify({ reason }),
+        callerIdentity: { source: 'none' },
+      });
+      // No content to fingerprint: the same keyed value as any record with none.
+      expect(record?.contentFingerprint).toBe(hmacSha256(AUDIT_KEY, ''));
+      expect(verifyChain(all as never).ok).toBe(true);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        type: 'security_event',
+        kind: 'call_interrupted',
+        toolName: 'echo',
+        action: 'error',
+        evidence: [`call.${reason}`],
+      });
+    },
+  );
+
+  it('never writes what the error said: an upstream message can echo the arguments', async () => {
+    const { gates, lines } = rig({});
+    await expect(
+      gates.onCall(callRequest, failing(coded('ProtocolError', -32603, 'bad id 10000000146'))),
+    ).rejects.toThrow('bad id 10000000146');
+
+    expect(lines.join('')).not.toContain('10000000146');
+    expect(lines.join('')).not.toContain('bad id');
+  });
+
+  it('writes the stderr diagnostic with the reason and the session', async () => {
+    const seen: Array<[string, Record<string, unknown>]> = [];
+    const { gates } = rig({ onEvent: (event, detail) => seen.push([event, detail]) });
+    await expect(gates.onCall(callRequest, failing(abort()))).rejects.toThrow();
+
+    expect(seen).toEqual([
+      [
+        'call_interrupted',
+        expect.objectContaining({ tool: 'echo', reason: 'cancelled', session: '01TESTSESSION' }),
+      ],
+    ]);
+  });
+
+  it('keeps the chain intact across an interrupted call between two good ones', async () => {
+    const { gates, records } = rig({});
+    await gates.onCall(callRequest, textResult('clean'));
+    await expect(gates.onCall(callRequest, failing(abort()))).rejects.toThrow();
+    await gates.onCall(callRequest, textResult('clean again'));
+
+    const all = records();
+    expect(all.map((r) => r.action)).toEqual(['allow', 'error', 'allow']);
+    expect(all.map((r) => r.seq)).toEqual([0, 1, 2]);
+    expect(verifyChain(all as never).ok).toBe(true);
+  });
+
+  it('records a scan that throws after the upstream answered, as scan_failed', async () => {
+    const { gates, records } = rig({});
+    const unreadable = {
+      get content(): never {
+        throw new Error('cannot read this result');
+      },
+    };
+
+    await expect(gates.onCall(callRequest, async () => unreadable as never)).rejects.toThrow(
+      'cannot read this result',
+    );
+
+    const all = records();
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({
+      action: 'error',
+      findings: ['call.scan_failed'],
+      maskedContent: JSON.stringify({ reason: 'scan_failed' }),
+    });
+    expect(verifyChain(all as never).ok).toBe(true);
+  });
+
+  it('still throws the original error when the audit write itself fails', async () => {
+    const seen: string[] = [];
+    const { gates } = rig({
+      onEvent: (event) => seen.push(event),
+      append: () => {
+        throw new Error('disk full');
+      },
+    });
+    const error = abort();
+
+    await expect(gates.onCall(callRequest, failing(error))).rejects.toBe(error);
+    expect(seen).toContain('audit_write_failed');
+  });
+
+  it('leaves the record of a call that completed exactly as it was', async () => {
+    const { gates, records } = rig({});
+    await gates.onCall(callRequest, textResult('clean'));
+
+    const [record] = records();
+    expect(record?.action).toBe('allow');
+    expect(record?.findings).toEqual([]);
+    expect(record?.maskedContent).toBe('clean');
+    expect(record?.contentFingerprint).toBe(hmacSha256(AUDIT_KEY, 'clean'));
+  });
+
+  it('writes the audit record first: a failing stderr or telemetry write does not keep it away', async () => {
+    const seen: string[] = [];
+    const { gates, records } = rig({
+      onEvent: (event) => {
+        seen.push(event);
+        if (event === 'call_interrupted') throw new Error('stderr is gone');
+      },
+    });
+    await expect(gates.onCall(callRequest, failing(abort()))).rejects.toThrow('aborted');
+
+    expect(records()).toHaveLength(1);
+    expect(records()[0]?.action).toBe('error');
+    expect(seen).toContain('notify_failed');
+    expect(seen).not.toContain('audit_write_failed');
+  });
+
+  it('reports a telemetry failure under its own name and still writes the record', async () => {
+    const seen: string[] = [];
+    const policy = parsePolicy({ version: 1 });
+    const lines: string[] = [];
+    const gates = buildGates({
+      policy,
+      compiledPolicy: compilePolicy(policy),
+      ruleset: RULESET,
+      serverName: 'echo',
+      sessionId: '01TESTSESSION',
+      sessionExact: true,
+      resolveIdentity: () => resolveIdentity({}),
+      correlationKey: undefined,
+      audit: new AuditWriter({
+        path: '/unused',
+        auditKey: AUDIT_KEY,
+        checkpointEvery: 1000,
+        checkpoint: undefined,
+        append: (_path, line) => {
+          lines.push(line);
+        },
+      }),
+      clock: () => 1_000,
+      onEvent: (event) => seen.push(event),
+      telemetry: {
+        emit: () => {
+          throw new Error('sink exploded');
+        },
+      },
+    });
+    await expect(gates.onCall(callRequest, failing(abort()))).rejects.toThrow('aborted');
+
+    expect(lines).toHaveLength(1);
+    expect(seen).toEqual(['telemetry_emit_failed', 'call_interrupted']);
+  });
+
+  it('classifies a reason without reading the message', () => {
+    expect(interruptionReason('text', 'forward')).toBe('forward_failed');
+    expect(interruptionReason(null, 'forward')).toBe('forward_failed');
+    expect(interruptionReason(coded('TimeoutError', 'x', ''), 'forward')).toBe('timeout');
+    expect(interruptionReason(abort(), 'scan')).toBe('scan_failed');
+  });
+});
+
+/**
+ * The same promise through the real SDK: a downstream client, the bridge with the
+ * real gates, and an upstream server, joined by in-memory transports. The
+ * classifier's inputs here are whatever the SDK really throws, not an error
+ * shaped by hand to match it.
+ */
+describe('a tools/call interrupted through the real SDK', () => {
+  const closers: Array<() => Promise<unknown>> = [];
+  afterEach(async () => {
+    await Promise.allSettled(closers.splice(0).map((close) => close()));
+  });
+
+  async function chain(
+    handler: (signal: AbortSignal) => Promise<never>,
+    options: { forwardTimeout?: number } = {},
+  ) {
+    const { gates, records, events } = rig({});
+    const forwardTimeout = options.forwardTimeout;
+    let started: () => void = () => {};
+    const upstreamSeen = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+
+    const upstream = new Server(
+      { name: 'upstream', version: '1.0.0' },
+      { capabilities: { tools: {} } },
+    );
+    upstream.setRequestHandler('tools/call', async (_request, ctx) => {
+      started();
+      return handler(ctx.mcpReq.signal);
+    });
+    const [upstreamClientSide, upstreamServerSide] = InMemoryTransport.createLinkedPair();
+    await upstream.connect(upstreamServerSide);
+    const upstreamClient = new Client({ name: 'proxy', version: '1.0.0' });
+    await upstreamClient.connect(upstreamClientSide);
+
+    const bridge = createBridge({
+      client: upstreamClient,
+      serverInfo: { name: 'mcpguard', version: '1.0.0' },
+      capabilities: { tools: {} },
+      gates:
+        forwardTimeout === undefined
+          ? gates
+          : {
+              ...gates,
+              // A real timeout needs a shorter clock than the bridge's default minute.
+              onCall: (request, _forward, context) =>
+                gates.onCall(
+                  request,
+                  async () =>
+                    (await upstreamClient.callTool(request.params, {
+                      timeout: forwardTimeout,
+                    })) as never,
+                  context,
+                ),
+            },
+    });
+    const [downstreamClientSide, downstreamServerSide] = InMemoryTransport.createLinkedPair();
+    await bridge.server.connect(downstreamServerSide);
+    const downstream = new Client({ name: 'caller', version: '1.0.0' });
+    await downstream.connect(downstreamClientSide);
+    closers.push(
+      () => downstream.close(),
+      () => bridge.close(),
+      () => upstream.close(),
+    );
+
+    return { downstream, upstream, upstreamSeen, records, events };
+  }
+
+  const hangUntilAborted = (signal: AbortSignal): Promise<never> =>
+    new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('upstream saw the abort')), {
+        once: true,
+      });
+    });
+
+  it('records a caller that cancels as cancelled, not as a timeout', async () => {
+    const { downstream, upstreamSeen, records, events } = await chain(hangUntilAborted);
+    const controller = new AbortController();
+
+    const pending = downstream.callTool(
+      { name: 'echo', arguments: { text: 'secret 10000000146' } },
+      { signal: controller.signal },
+    );
+    const outcome = pending.then(
+      () => 'resolved',
+      () => 'rejected',
+    );
+    await upstreamSeen;
+    controller.abort('user pressed stop');
+    expect(await outcome).toBe('rejected');
+    await expect.poll(() => records().length).toBe(1);
+
+    const [record] = records();
+    expect(record).toMatchObject({
+      kind: 'tool_call',
+      toolName: 'echo',
+      action: 'error',
+      findings: ['call.cancelled'],
+      maskedContent: JSON.stringify({ reason: 'cancelled' }),
+    });
+    expect(JSON.stringify(record)).not.toContain('10000000146');
+    expect(JSON.stringify(record)).not.toContain('pressed stop');
+    expect(verifyChain(records() as never).ok).toBe(true);
+    expect(events.map((e) => [e.kind, e.evidence])).toEqual([
+      ['call_interrupted', ['call.cancelled']],
+    ]);
+  });
+
+  it('records an upstream that outlasts the request timeout as a timeout', async () => {
+    const { downstream, records } = await chain(hangUntilAborted, { forwardTimeout: 30 });
+
+    await expect(downstream.callTool({ name: 'echo', arguments: {} })).rejects.toThrow();
+    await expect.poll(() => records().length).toBe(1);
+
+    expect(records()[0]).toMatchObject({ action: 'error', findings: ['call.timeout'] });
+  });
+
+  it('records an upstream that answers with a JSON-RPC error as upstream_error', async () => {
+    const { downstream, records } = await chain(async () => {
+      throw new ProtocolError(ProtocolErrorCode.InternalError, 'failed for 10000000146');
+    });
+
+    await expect(downstream.callTool({ name: 'echo', arguments: {} })).rejects.toThrow();
+    await expect.poll(() => records().length).toBe(1);
+
+    expect(records()[0]).toMatchObject({ action: 'error', findings: ['call.upstream_error'] });
+    expect(JSON.stringify(records()[0])).not.toContain('10000000146');
+  });
+
+  it('records an upstream whose connection drops mid-call as connection_closed', async () => {
+    const { downstream, upstream, upstreamSeen, records } = await chain(hangUntilAborted);
+
+    const outcome = downstream.callTool({ name: 'echo', arguments: {} }).then(
+      () => 'resolved',
+      () => 'rejected',
+    );
+    await upstreamSeen;
+    await upstream.close();
+    expect(await outcome).toBe('rejected');
+    await expect.poll(() => records().length).toBe(1);
+
+    expect(records()[0]).toMatchObject({ action: 'error', findings: ['call.connection_closed'] });
     expect(verifyChain(records() as never).ok).toBe(true);
   });
 });

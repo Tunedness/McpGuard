@@ -452,6 +452,60 @@ export function buildGates(deps: RuntimeDeps): GuardGates {
     });
   };
 
+  /**
+   * Writes down a `tools/call` that was let through and then never produced an
+   * answer: the upstream died or errored, the caller cancelled, or the scan
+   * threw. The reason is one word from a closed list; the error's own message is
+   * not used, because an upstream's message can echo the arguments it was given.
+   * There is no result, so there is no content: the masked text is empty and the
+   * fingerprint is taken over the empty string, as for every other record that
+   * has nothing to fingerprint.
+   *
+   * It never throws, and the audit record goes first: a stderr or telemetry
+   * failure must not keep the one thing this exists for from being written, and
+   * each failure is reported under its own name. The caller still gets the
+   * original error, not a different one.
+   */
+  const reportInterruption = (
+    call: CallContext,
+    toolName: string,
+    reason: InterruptionReason,
+  ): void => {
+    const evidence = [`call.${reason}`];
+    const attempt = (step: () => void, failure: string): void => {
+      try {
+        step();
+      } catch {
+        try {
+          deps.onEvent(failure, { session: call.session.id, tool: toolName, reason });
+        } catch {
+          // Nothing is left to report to; the original error is what matters.
+        }
+      }
+    };
+    attempt(
+      () =>
+        record(
+          call,
+          'tool_call',
+          toolName,
+          'error',
+          undefined,
+          evidence,
+          [],
+          JSON.stringify({ reason }),
+          '',
+        ),
+      'audit_write_failed',
+    );
+    attempt(
+      () =>
+        emit(call, 'call_interrupted', 'security_event', toolName, 'error', undefined, evidence),
+      'telemetry_emit_failed',
+    );
+    attempt(() => notify(call, 'call_interrupted', { tool: toolName, reason }), 'notify_failed');
+  };
+
   const contextFor = (toolName: string): GuardContext => ({
     policy: deps.compiledPolicy,
     ruleset: deps.ruleset,
@@ -875,9 +929,23 @@ export function buildGates(deps: RuntimeDeps): GuardGates {
       if (checkCombinations(toolName, call)) {
         return blockedResult('deny', 0, deps.ruleset.rulesetVersion) as never;
       }
-      const upstream = await forward();
-      const guarded = guardResult(contextFor(toolName), deps.serverName, toolName, upstream);
-      const judged = await tier2('tool_result', toolName, guarded);
+      // The call is on record from here on, whatever happens to it. Everything
+      // above refused it or recorded why; from this point the upstream is asked,
+      // and an upstream that dies, a client that cancels or a scan that throws
+      // must not leave the call without a trail (ADR-004).
+      let phase: InterruptionPhase = 'forward';
+      let upstream: Awaited<ReturnType<typeof forward>>;
+      let guarded: ReturnType<typeof guardResult>;
+      let judged: Tier2Outcome | undefined;
+      try {
+        upstream = await forward();
+        phase = 'scan';
+        guarded = guardResult(contextFor(toolName), deps.serverName, toolName, upstream);
+        judged = await tier2('tool_result', toolName, guarded);
+      } catch (error) {
+        reportInterruption(call, toolName, interruptionReason(error, phase));
+        throw error;
+      }
       const action = judged?.action ?? guarded.action;
       const findings = guarded.verdicts.flatMap((v) => v.findings.map((f) => f.ruleId));
       const piiKinds = guarded.verdicts.flatMap((v) => v.piiFindings.map((f) => f.kind));
@@ -983,6 +1051,41 @@ export function buildGates(deps: RuntimeDeps): GuardGates {
       return guarded.result as never;
     },
   };
+}
+
+/** Where a `tools/call` was when it stopped. */
+type InterruptionPhase = 'forward' | 'scan';
+
+/** Why a `tools/call` stopped, from a closed list: never anything the error carried as text. */
+export type InterruptionReason =
+  | 'cancelled'
+  | 'timeout'
+  | 'connection_closed'
+  | 'upstream_error'
+  | 'forward_failed'
+  | 'scan_failed';
+
+/**
+ * Classifies what stopped a call without reading its message.
+ *
+ * The SDK's `SdkError` carries a string code, its `ProtocolError` a numeric
+ * JSON-RPC one (the upstream answered with an error). The bridge forwards with
+ * the downstream request's signal, and the SDK rejects an aborted request with
+ * `REQUEST_TIMEOUT` too: the caller's `notifications/cancelled` reaches `forward`
+ * as an `SdkError` with that code and no `data`, while a real timeout always
+ * carries what it timed out on (`{ timeout }` or `{ maxTotalTimeout, ... }`).
+ * Reading the code alone would record a caller who gave up as a slow upstream.
+ */
+export function interruptionReason(error: unknown, phase: InterruptionPhase): InterruptionReason {
+  if (phase === 'scan') return 'scan_failed';
+  if (typeof error !== 'object' || error === null) return 'forward_failed';
+  const { name, code, data } = error as { name?: unknown; code?: unknown; data?: unknown };
+  if (name === 'AbortError') return 'cancelled';
+  if (code === 'REQUEST_TIMEOUT') return data === undefined ? 'cancelled' : 'timeout';
+  if (name === 'TimeoutError') return 'timeout';
+  if (code === 'CONNECTION_CLOSED') return 'connection_closed';
+  if (typeof code === 'number') return 'upstream_error';
+  return 'forward_failed';
 }
 
 /**
