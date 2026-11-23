@@ -11,7 +11,7 @@
  */
 import { compilePolicy, escapeUnsafeJson } from '@tunedness/mcpguard-core';
 import { eraOf, listAllTools, type WrapHandle, wrapStdioServer } from '@tunedness/mcpguard-proxy';
-import { AuditWriter, readChainTail } from '../audit-writer.js';
+import { openAudit, reportLockTakeover, resolveAuditPath } from '../audit-writer.js';
 import { loadPolicy, resolveAgainst } from '../config.js';
 import { CliError, EXIT, messageOf } from '../errors.js';
 import { type CliContext, writeLines } from '../io.js';
@@ -97,10 +97,16 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
             ),
         })
       : NULL_TELEMETRY;
-  const auditPath = resolveAgainst(loaded.dir, loaded.policy.audit.path);
-  // Continue the chain an earlier process left in this file (ADR-004); a log that
-  // cannot be continued stops the start here, before anything is spawned or bound.
-  const resumeFrom = loaded.policy.audit.enabled ? readChainTail(auditPath) : undefined;
+  // Without `--name` the server is called "server" in the rules and the records, and two
+  // unnamed wraps of different upstreams would share one log: its file name is derived from
+  // the command instead (ADR-004, 2026-11-23 amendment).
+  const auditPath = resolveAuditPath(
+    loaded.dir,
+    loaded.policy.audit.path,
+    parsed.name === undefined
+      ? { via: 'wrap', unnamed: { command: parsed.command, args: parsed.args } }
+      : { via: 'wrap', serverName },
+  );
   const checkpointSink = loaded.policy.audit.enabled
     ? checkpointSinkFor(
         loaded.policy.audit,
@@ -117,143 +123,163 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
         }),
       )
     : undefined;
-  const audit = loaded.policy.audit.enabled
-    ? new AuditWriter({
-        path: auditPath,
-        resumeFrom,
-        auditKey:
-          loaded.policy.audit.key_env !== undefined
-            ? context.env[loaded.policy.audit.key_env]
-            : undefined,
-        checkpointEvery: loaded.policy.audit.checkpoint_every,
-        // A checkpoint that goes missing is reported on stderr and as a security event.
-        checkpoint: checkpointSink,
-      })
+  // One writer per log (ADR-004): the lock comes before the chain tail is read, and the
+  // tail continues the chain an earlier process left. A log held by a live process, or
+  // one that cannot be continued, stops the start here, before anything is spawned.
+  const opened = loaded.policy.audit.enabled
+    ? openAudit(
+        {
+          path: auditPath,
+          auditKey:
+            loaded.policy.audit.key_env !== undefined
+              ? context.env[loaded.policy.audit.key_env]
+              : undefined,
+          checkpointEvery: loaded.policy.audit.checkpoint_every,
+          // A checkpoint that goes missing is reported on stderr and as a security event.
+          checkpoint: checkpointSink,
+        },
+        undefined,
+        loaded.policy.audit.path === undefined ? 'wrap-default' : 'policy',
+      )
     : undefined;
-  const recordsAtStart = audit?.count ?? 0;
+  const audit = opened?.writer;
+  try {
+    if (
+      opened !== undefined &&
+      parsed.name === undefined &&
+      loaded.policy.audit.path === undefined
+    ) {
+      // The path is derived, so say which one it is: it is where `audit verify` has to look.
+      context.stderr.write(
+        `[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event: 'audit_path', session: sessionId, path: auditPath, derivedFrom: 'the upstream command (no --name given)' }))}\n`,
+      );
+    }
+    if (opened?.lock.tookOverFrom !== undefined) {
+      reportLockTakeover(
+        opened.lock.tookOverFrom,
+        auditPath,
+        (event, detail) =>
+          context.stderr.write(
+            `[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event, session: sessionId, ...detail }))}\n`,
+          ),
+        telemetry,
+        Date.now,
+        sessionId,
+        serverName,
+      );
+    }
 
-  /**
-   * Publishes the chain head once more as the session ends (ADR-004). The writer
-   * publishes one every `checkpoint_every` records, so a session that ends between
-   * two of them, or before the first, leaves its last records under no published
-   * head, and a log cut back to before them still verifies. Nothing is written when
-   * this process wrote nothing, or when its last record already carried a checkpoint.
-   */
-  const publishFinalCheckpoint = (): void => {
-    if (audit === undefined || checkpointSink === undefined) return;
-    if (audit.count === recordsAtStart) return;
-    if (audit.count % loaded.policy.audit.checkpoint_every === 0) return;
-    // The line the writer itself publishes, so a receiver reads both alike.
-    checkpointSink.write(
-      `[mcpguard] ${JSON.stringify({ event: 'audit_checkpoint', seq: audit.count - 1, head: audit.head })}\n`,
-    );
-  };
+    if (unmatched !== undefined) {
+      reportUnmatchedServer(
+        unmatched,
+        (event, detail) =>
+          context.stderr.write(
+            `[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event, session: sessionId, ...detail }))}\n`,
+          ),
+        telemetry,
+        Date.now,
+        sessionId,
+      );
+    }
 
-  if (unmatched !== undefined) {
-    reportUnmatchedServer(
-      unmatched,
-      (event, detail) =>
+    // Off unless the policy turns it on; then one judge, one breaker, for this process.
+    const judge = buildJudge(loaded.policy, {
+      headers: headersFrom(context.env, loaded.policy.judge.headers_env),
+      clock: () => Date.now(),
+      onUnavailable: (info) => {
+        context.stderr.write(
+          `[mcpguard] ${JSON.stringify({ event: 'judge_error', session: sessionId, reason: 'circuit_open', ...info })}\n`,
+        );
+        telemetry.emit({
+          type: 'security_event',
+          kind: 'judge_unavailable',
+          at: Date.now(),
+          sessionId,
+          serverName,
+          toolName: undefined,
+          score: undefined,
+          action: 'none',
+          evidence: ['judge.circuit_open'],
+        });
+      },
+    });
+
+    // The bridge exists only once the client's first message has named an era, and
+    // the identity ladder and the manifest gate read from it, so it is reached
+    // through the running wrap. A call that arrives before it is set sees no
+    // identity, which fails towards the policy's default, never towards a role.
+    let wrap: WrapHandle | undefined;
+    const clientName = (): string | undefined => {
+      const downstream: DownstreamView | undefined = wrap?.current()?.server;
+      const negotiated = downstream?.getNegotiatedProtocolVersion();
+      // ADR-010: the modern era has no `initialize`, so there is no rung to read.
+      if (negotiated === undefined || eraOf(negotiated) === 'modern') return undefined;
+      return downstream?.getClientVersion()?.name;
+    };
+
+    const gates = buildGates({
+      policy: loaded.policy,
+      compiledPolicy: compiled,
+      ruleset,
+      serverName,
+      sessionId,
+      sessionExact: true,
+      resolveIdentity: () =>
+        resolveIdentity({
+          flag: parsed.identity,
+          env: context.env.MCPGUARD_IDENTITY,
+          clientName: clientName(),
+        }),
+      correlationKey: readKey(context.env, loaded.policy.pii.correlation_key_env),
+      audit,
+      lock: loaded.policy.lock.enabled
+        ? fileLockStore(resolveAgainst(loaded.dir, loaded.policy.lock.path))
+        : undefined,
+      fetchTools: async () => {
+        const upstream = wrap?.current()?.client;
+        if (upstream === undefined) throw new Error('the upstream is not connected yet');
+        return listAllTools(upstream);
+      },
+      clock: () => Date.now(),
+      telemetry,
+      judge,
+      onEvent: (event, detail) =>
         context.stderr.write(
           `[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event, session: sessionId, ...detail }))}\n`,
         ),
-      telemetry,
-      Date.now,
-      sessionId,
-    );
-  }
+    });
 
-  // Off unless the policy turns it on; then one judge, one breaker, for this process.
-  const judge = buildJudge(loaded.policy, {
-    headers: headersFrom(context.env, loaded.policy.judge.headers_env),
-    clock: () => Date.now(),
-    onUnavailable: (info) => {
-      context.stderr.write(
-        `[mcpguard] ${JSON.stringify({ event: 'judge_error', session: sessionId, reason: 'circuit_open', ...info })}\n`,
-      );
-      telemetry.emit({
-        type: 'security_event',
-        kind: 'judge_unavailable',
-        at: Date.now(),
-        sessionId,
-        serverName,
-        toolName: undefined,
-        score: undefined,
-        action: 'none',
-        evidence: ['judge.circuit_open'],
+    try {
+      wrap = await wrapStdioServer({
+        command: parsed.command,
+        args: parsed.args,
+        clientName: 'mcpguard',
+        gates,
+        onError: (error) =>
+          context.stderr.write(
+            `[mcpguard] ${JSON.stringify({ event: 'error', message: error.message })}\n`,
+          ),
       });
-    },
-  });
-
-  // The bridge exists only once the client's first message has named an era, and
-  // the identity ladder and the manifest gate read from it, so it is reached
-  // through the running wrap. A call that arrives before it is set sees no
-  // identity, which fails towards the policy's default, never towards a role.
-  let wrap: WrapHandle | undefined;
-  const clientName = (): string | undefined => {
-    const downstream: DownstreamView | undefined = wrap?.current()?.server;
-    const negotiated = downstream?.getNegotiatedProtocolVersion();
-    // ADR-010: the modern era has no `initialize`, so there is no rung to read.
-    if (negotiated === undefined || eraOf(negotiated) === 'modern') return undefined;
-    return downstream?.getClientVersion()?.name;
-  };
-
-  const gates = buildGates({
-    policy: loaded.policy,
-    compiledPolicy: compiled,
-    ruleset,
-    serverName,
-    sessionId,
-    sessionExact: true,
-    resolveIdentity: () =>
-      resolveIdentity({
-        flag: parsed.identity,
-        env: context.env.MCPGUARD_IDENTITY,
-        clientName: clientName(),
-      }),
-    correlationKey: readKey(context.env, loaded.policy.pii.correlation_key_env),
-    audit,
-    lock: loaded.policy.lock.enabled
-      ? fileLockStore(resolveAgainst(loaded.dir, loaded.policy.lock.path))
-      : undefined,
-    fetchTools: async () => {
-      const upstream = wrap?.current()?.client;
-      if (upstream === undefined) throw new Error('the upstream is not connected yet');
-      return listAllTools(upstream);
-    },
-    clock: () => Date.now(),
-    telemetry,
-    judge,
-    onEvent: (event, detail) =>
-      context.stderr.write(
-        `[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event, session: sessionId, ...detail }))}\n`,
-      ),
-  });
-
-  try {
-    wrap = await wrapStdioServer({
-      command: parsed.command,
-      args: parsed.args,
-      clientName: 'mcpguard',
-      gates,
-      onError: (error) =>
-        context.stderr.write(
-          `[mcpguard] ${JSON.stringify({ event: 'error', message: error.message })}\n`,
-        ),
-    });
-    // Runs until the client goes away (stdin ends) or the wrapped server does.
-    await wrap.closed;
-    // Returns once the child is stopped, so the exit code is not reported while
-    // the server is still running.
-    await wrap.close();
-    // A client that hangs up is the normal end; a server that vanished is not.
-    return wrap.endedBy() === 'upstream' ? EXIT.runtime : EXIT.ok;
-  } catch (error) {
-    throw new CliError(`wrap failed: ${messageOf(error)}`, {
-      exitCode: EXIT.runtime,
-      cause: error,
-    });
+      // Runs until the client goes away (stdin ends) or the wrapped server does.
+      await wrap.closed;
+      // Returns once the child is stopped, so the exit code is not reported while
+      // the server is still running.
+      await wrap.close();
+      // A client that hangs up is the normal end; a server that vanished is not.
+      return wrap.endedBy() === 'upstream' ? EXIT.runtime : EXIT.ok;
+    } catch (error) {
+      throw new CliError(`wrap failed: ${messageOf(error)}`, {
+        exitCode: EXIT.runtime,
+        cause: error,
+      });
+    }
   } finally {
-    publishFinalCheckpoint();
+    // The session's last records go out under a published head, then the log is free.
+    try {
+      audit?.finalCheckpoint();
+    } finally {
+      opened?.lock.release();
+    }
   }
 }
 

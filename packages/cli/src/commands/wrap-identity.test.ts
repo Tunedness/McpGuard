@@ -63,7 +63,7 @@ async function callThrough(options: {
   client = new Client({ name: options.clientName, version: '0.0.0' });
   await client.connect(transport);
   const result = await client.callTool({ name: 'echo', arguments: { text: 'hello' } });
-  const log = readFileSync(join(dir, '.mcpguard', 'audit.jsonl'), 'utf8')
+  const log = readFileSync(join(dir, '.mcpguard', 'audit-echo.jsonl'), 'utf8')
     .trim()
     .split('\n');
   return {
@@ -212,7 +212,7 @@ servers:
       refused,
     );
 
-    const records = readFileSync(join(where, '.mcpguard', 'audit.jsonl'), 'utf8')
+    const records = readFileSync(join(where, '.mcpguard', 'audit-catalog.jsonl'), 'utf8')
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line) as Record<string, unknown>);

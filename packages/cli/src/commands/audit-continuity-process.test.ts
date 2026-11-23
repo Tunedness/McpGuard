@@ -45,9 +45,11 @@ function scenario(name: string): string {
   return cwd;
 }
 
-const auditFile = (cwd: string): string => join(cwd, '.mcpguard', 'audit.jsonl');
-const linesOf = (cwd: string): string[] =>
-  readFileSync(auditFile(cwd), 'utf8')
+/** Where the default log lands: `wrap` per server name (`--name echo`), `serve` one. */
+const auditFile = (cwd: string, mode: 'wrap' | 'serve'): string =>
+  join(cwd, '.mcpguard', mode === 'wrap' ? 'audit-echo.jsonl' : 'audit.jsonl');
+const linesOf = (cwd: string, mode: 'wrap' | 'serve'): string[] =>
+  readFileSync(auditFile(cwd, mode), 'utf8')
     .split('\n')
     .filter((line) => line !== '');
 
@@ -122,12 +124,12 @@ describe.each([
   it('continues the chain across processes: audit verify says intact and exits 0', async () => {
     const cwd = scenario(`${mode}-continues`);
     await session(cwd);
-    const afterFirst = linesOf(cwd).length;
+    const afterFirst = linesOf(cwd, mode).length;
     expect(afterFirst).toBeGreaterThan(0);
     await session(cwd);
-    expect(linesOf(cwd).length).toBeGreaterThan(afterFirst);
+    expect(linesOf(cwd, mode).length).toBeGreaterThan(afterFirst);
 
-    const records = linesOf(cwd).map((line) => JSON.parse(line));
+    const records = linesOf(cwd, mode).map((line) => JSON.parse(line));
     expect(records.map((r) => r.seq)).toEqual(records.map((_, i) => i));
     expect(verifyChain(records).ok).toBe(true);
 
@@ -140,9 +142,9 @@ describe.each([
     const cwd = scenario(`${mode}-refuses`);
     await session(cwd);
     // A half-written last record: the shape a crash mid-append leaves behind.
-    appendFileSync(auditFile(cwd), '{"seq":99,"prevHash":"00');
-    const size = statSync(auditFile(cwd)).size;
-    const before = readFileSync(auditFile(cwd));
+    appendFileSync(auditFile(cwd, mode), '{"seq":99,"prevHash":"00');
+    const size = statSync(auditFile(cwd, mode)).size;
+    const before = readFileSync(auditFile(cwd, mode));
 
     const args =
       mode === 'wrap'
@@ -160,7 +162,7 @@ describe.each([
     expect(result.stderr).toContain('audit verify');
     // Nothing went to the agent's stream.
     expect(result.stdout).toBe('');
-    expect(statSync(auditFile(cwd)).size).toBe(size);
-    expect(readFileSync(auditFile(cwd)).equals(before)).toBe(true);
+    expect(statSync(auditFile(cwd, mode)).size).toBe(size);
+    expect(readFileSync(auditFile(cwd, mode)).equals(before)).toBe(true);
   }, 60_000);
 });

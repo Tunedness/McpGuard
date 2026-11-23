@@ -34,7 +34,10 @@ pii:
 
 audit:
   enabled: true
-  path: .mcpguard/audit.jsonl
+  # Each \`wrap\` server writes .mcpguard/audit-<name>.jsonl and \`serve\` writes
+  # .mcpguard/audit.jsonl. Set a path only to choose the file yourself; a log has
+  # one writer at a time, so two processes cannot share one.
+  # path: .mcpguard/audit.jsonl
 
 lock:
   enabled: true

@@ -30,7 +30,15 @@
  * `npm run e2e:acceptance` builds first. POSIX only.
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -295,7 +303,19 @@ const tokenLines = (hashToken) => [
 // ---------------------------------------------------------------------------
 // Reading what a scenario left behind
 
-const auditPath = (dir) => join(dir, '.mcpguard', 'audit.jsonl');
+/**
+ * The scenario's audit log. A policy that sets no `audit.path` gets one per process: `wrap`
+ * writes `audit-<server name>.jsonl`, `serve` writes `audit.jsonl`. Each scenario directory
+ * holds one guard, so its log is the only file of that shape (before the first call, none).
+ */
+function auditPath(dir) {
+  const logDir = join(dir, '.mcpguard');
+  const logs = existsSync(logDir)
+    ? readdirSync(logDir).filter((name) => /^audit(-.+)?\.jsonl$/.test(name))
+    : [];
+  assert(logs.length <= 1, `more than one audit log in ${logDir}: ${logs.join(', ')}`);
+  return join(logDir, logs[0] ?? 'audit.jsonl');
+}
 
 function auditRecords(dir) {
   if (!existsSync(auditPath(dir))) return [];

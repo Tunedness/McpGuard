@@ -294,8 +294,15 @@ const SyslogSchema = z
 const AuditSchema = z
   .strictObject({
     enabled: z.boolean().default(true),
-    /** Relative paths resolve against the policy file, not the process cwd. */
-    path: z.string().min(1).default('.mcpguard/audit.jsonl'),
+    /**
+     * Relative paths resolve against the policy file, not the process cwd.
+     *
+     * Left out, the log is the process's own and the runtime picks it (ADR-004,
+     * single-writer lock): `wrap` writes `.mcpguard/audit-<server name>.jsonl`, `serve`
+     * `.mcpguard/audit.jsonl`. A path set here is shared by everything that reads this
+     * policy, and a log has one writer at a time: the second process is refused.
+     */
+    path: z.string().min(1).optional(),
     /** How often the running chain head is published outside the file. */
     checkpoint_every: positiveInt().default(100),
     /**

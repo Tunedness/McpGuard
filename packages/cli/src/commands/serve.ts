@@ -37,7 +37,7 @@ import {
   startHttpEndpoint,
   type UpstreamTarget,
 } from '@tunedness/mcpguard-proxy';
-import { AuditWriter, readChainTail } from '../audit-writer.js';
+import { openAudit, reportLockTakeover, resolveAuditPath } from '../audit-writer.js';
 import { loadPolicy, resolveAgainst } from '../config.js';
 import { CliError, EXIT, messageOf } from '../errors.js';
 import { type CliContext, writeLines } from '../io.js';
@@ -314,179 +314,205 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
     reportUnmatchedServer(unmatched, out, telemetry, Date.now, ulid());
   }
 
-  const auditPath = resolveAgainst(loaded.dir, policy.audit.path);
-  // Continue the chain an earlier process left in this file (ADR-004); a log that
-  // cannot be continued stops the start here, before anything is spawned or bound.
-  const audit = policy.audit.enabled
-    ? new AuditWriter({
-        path: auditPath,
-        resumeFrom: readChainTail(auditPath),
-        auditKey:
-          policy.audit.key_env !== undefined ? context.env[policy.audit.key_env] : undefined,
-        checkpointEvery: policy.audit.checkpoint_every,
-        // A checkpoint that goes missing is reported on stderr and as a security event.
-        checkpoint: checkpointSinkFor(
-          policy.audit,
-          context.stderr,
-          checkpointFailureReporter({
-            out,
-            telemetry,
-            clock: Date.now,
-            sessionId: ulid(),
-            serverName: '*',
-          }),
-        ),
-      })
+  const auditPath = resolveAuditPath(loaded.dir, policy.audit.path, { via: 'serve' });
+  // One writer per log (ADR-004): the lock comes before the chain tail is read, and the
+  // tail continues the chain an earlier process left. A log held by a live process, or
+  // one that cannot be continued, stops the start here, before anything is spawned or bound.
+  const opened = policy.audit.enabled
+    ? openAudit(
+        {
+          path: auditPath,
+          auditKey:
+            policy.audit.key_env !== undefined ? context.env[policy.audit.key_env] : undefined,
+          checkpointEvery: policy.audit.checkpoint_every,
+          // A checkpoint that goes missing is reported on stderr and as a security event.
+          checkpoint: checkpointSinkFor(
+            policy.audit,
+            context.stderr,
+            checkpointFailureReporter({
+              out,
+              telemetry,
+              clock: Date.now,
+              sessionId: ulid(),
+              serverName: '*',
+            }),
+          ),
+        },
+        undefined,
+        policy.audit.path === undefined ? 'serve-default' : 'policy',
+      )
     : undefined;
-
-  // One history for every server: a combination rule is about what a session has
-  // done, and a session may have done it on two servers. Marks carry the server.
-  const history =
-    compiled.combinations.length > 0
-      ? new CombinationHistory(
-          Math.max(...compiled.combinations.map((combination) => combination.rule.window)),
-        )
-      : undefined;
-  const lock = policy.lock.enabled
-    ? fileLockStore(resolveAgainst(loaded.dir, policy.lock.path))
-    : undefined;
-  const correlationKey = readKey(context.env, policy.pii.correlation_key_env);
-  // One judge for every server: one endpoint, one breaker, one in-flight limit.
-  const judgeSession = ulid();
-  const judge = buildJudge(policy, {
-    headers: headersFrom(context.env, policy.judge.headers_env),
-    clock: () => Date.now(),
-    onUnavailable: (info) => {
-      out('judge_error', { session: judgeSession, reason: 'circuit_open', ...info });
-      telemetry.emit({
-        type: 'security_event',
-        kind: 'judge_unavailable',
-        at: Date.now(),
-        sessionId: judgeSession,
-        serverName: '*',
-        toolName: undefined,
-        score: undefined,
-        action: 'none',
-        evidence: ['judge.circuit_open'],
-      });
-    },
-  });
-
-  const servers: GatewayServer<CallContext>[] = definitions.map((definition) => ({
-    name: definition.name,
-    target: definition.target,
-    // Built for this server's name: its scan and access rules, its entry in the
-    // lock and its halt are looked up by it, and no other server's state is read.
-    gates: buildGates({
-      policy,
-      compiledPolicy: compiled,
-      ruleset,
-      serverName: definition.name,
-      correlationKey,
-      audit,
-      lock,
-      history,
-      clock: () => Date.now(),
-      telemetry,
-      judge,
-      onEvent: out,
-    }),
-  }));
-
-  /** Who is calling: a token's identity when one was presented, else what the client calls itself. */
-  const identityOf = (input: GatewayCallInput): IdentityResolution =>
-    input.tokenIdentity !== undefined
-      ? { identity: input.tokenIdentity, source: 'token', exact: true }
-      : resolveIdentity({ clientName: input.clientInfo?.name });
-
-  const gateway = createHttpGateway<CallContext>({
-    servers,
-    callContext: (input) => ({
-      session: {
-        id: input.session.sessionId,
-        source: input.session.source,
-        exact: input.session.exact,
-      },
-      identity: identityOf(input),
-      trace: parseTraceparent(input.traceparent),
-      listTools: input.listTools,
-      connection: input.connection,
-      upstream: input.upstream,
-    }),
-    sessionOf: (call) => call.session.id,
-    auth: createBearerAuthenticator(
-      policy.auth.tokens.map((token) => ({
-        identity: token.identity,
-        tokenSha256: token.token_sha256,
-      })),
-    ),
-    allowedHosts: policy.http.allowed_hosts,
-    allowedOrigins: policy.http.allowed_origins,
-    session: {
-      key: policy.session.key,
-      idleTimeoutMs: policy.session.idle_timeout,
-      maxBindings: policy.session.max_sessions,
-    },
-    maxUpstreamConnections: policy.session.max_upstream_connections,
-    maxBodyBytes: policy.http.max_body_bytes,
-    maxUpstreamResponseBytes: policy.http.max_upstream_response_bytes,
-    clientName: 'mcpguard',
-    version: PROXY_VERSION,
-    onError: (error) => out('error', { message: error.message }),
-    onEvent: out,
-  });
-
-  let endpoint: Awaited<ReturnType<typeof startHttpEndpoint>>;
+  const audit = opened?.writer;
   try {
-    endpoint = await startHttpEndpoint({
-      handler: gateway.fetch,
-      host,
-      port,
+    if (opened?.lock.tookOverFrom !== undefined) {
+      reportLockTakeover(
+        opened.lock.tookOverFrom,
+        auditPath,
+        out,
+        telemetry,
+        Date.now,
+        ulid(),
+        '*',
+      );
+    }
+
+    // One history for every server: a combination rule is about what a session has
+    // done, and a session may have done it on two servers. Marks carry the server.
+    const history =
+      compiled.combinations.length > 0
+        ? new CombinationHistory(
+            Math.max(...compiled.combinations.map((combination) => combination.rule.window)),
+          )
+        : undefined;
+    const lock = policy.lock.enabled
+      ? fileLockStore(resolveAgainst(loaded.dir, policy.lock.path))
+      : undefined;
+    const correlationKey = readKey(context.env, policy.pii.correlation_key_env);
+    // One judge for every server: one endpoint, one breaker, one in-flight limit.
+    const judgeSession = ulid();
+    const judge = buildJudge(policy, {
+      headers: headersFrom(context.env, policy.judge.headers_env),
+      clock: () => Date.now(),
+      onUnavailable: (info) => {
+        out('judge_error', { session: judgeSession, reason: 'circuit_open', ...info });
+        telemetry.emit({
+          type: 'security_event',
+          kind: 'judge_unavailable',
+          at: Date.now(),
+          sessionId: judgeSession,
+          serverName: '*',
+          toolName: undefined,
+          score: undefined,
+          action: 'none',
+          evidence: ['judge.circuit_open'],
+        });
+      },
+    });
+
+    const servers: GatewayServer<CallContext>[] = definitions.map((definition) => ({
+      name: definition.name,
+      target: definition.target,
+      // Built for this server's name: its scan and access rules, its entry in the
+      // lock and its halt are looked up by it, and no other server's state is read.
+      gates: buildGates({
+        policy,
+        compiledPolicy: compiled,
+        ruleset,
+        serverName: definition.name,
+        correlationKey,
+        audit,
+        lock,
+        history,
+        clock: () => Date.now(),
+        telemetry,
+        judge,
+        onEvent: out,
+      }),
+    }));
+
+    /** Who is calling: a token's identity when one was presented, else what the client calls itself. */
+    const identityOf = (input: GatewayCallInput): IdentityResolution =>
+      input.tokenIdentity !== undefined
+        ? { identity: input.tokenIdentity, source: 'token', exact: true }
+        : resolveIdentity({ clientName: input.clientInfo?.name });
+
+    const gateway = createHttpGateway<CallContext>({
+      servers,
+      callContext: (input) => ({
+        session: {
+          id: input.session.sessionId,
+          source: input.session.source,
+          exact: input.session.exact,
+        },
+        identity: identityOf(input),
+        trace: parseTraceparent(input.traceparent),
+        listTools: input.listTools,
+        connection: input.connection,
+        upstream: input.upstream,
+      }),
+      sessionOf: (call) => call.session.id,
+      auth: createBearerAuthenticator(
+        policy.auth.tokens.map((token) => ({
+          identity: token.identity,
+          tokenSha256: token.token_sha256,
+        })),
+      ),
+      allowedHosts: policy.http.allowed_hosts,
+      allowedOrigins: policy.http.allowed_origins,
+      session: {
+        key: policy.session.key,
+        idleTimeoutMs: policy.session.idle_timeout,
+        maxBindings: policy.session.max_sessions,
+      },
+      maxUpstreamConnections: policy.session.max_upstream_connections,
       maxBodyBytes: policy.http.max_body_bytes,
-      maxInflight: policy.http.max_inflight,
+      maxUpstreamResponseBytes: policy.http.max_upstream_response_bytes,
+      clientName: 'mcpguard',
+      version: PROXY_VERSION,
       onError: (error) => out('error', { message: error.message }),
+      onEvent: out,
     });
-  } catch (error) {
+
+    let endpoint: Awaited<ReturnType<typeof startHttpEndpoint>>;
+    try {
+      endpoint = await startHttpEndpoint({
+        handler: gateway.fetch,
+        host,
+        port,
+        maxBodyBytes: policy.http.max_body_bytes,
+        maxInflight: policy.http.max_inflight,
+        onError: (error) => out('error', { message: error.message }),
+      });
+    } catch (error) {
+      await gateway.close();
+      throw new CliError(`serve failed to bind ${host}:${port}: ${messageOf(error)}`, {
+        exitCode: EXIT.runtime,
+        cause: error,
+      });
+    }
+
+    const probed = await gateway.probe();
+    const shownHost = endpoint.host.includes(':') ? `[${endpoint.host}]` : endpoint.host;
+    out('serve_started', {
+      host: endpoint.host,
+      port: endpoint.port,
+      servers: definitions.map((definition) => {
+        const probe = probed.find((entry) => entry.server === definition.name);
+        return {
+          name: definition.name,
+          url: `http://${shownHost}:${endpoint.port}/mcp/${definition.name}`,
+          upstream: 'url' in definition.target ? 'http' : 'stdio',
+          defined: definition.source,
+          upstreamEra: probe?.era ?? 'unavailable',
+          ...(probe?.reason !== undefined ? { upstreamNote: probe.reason } : {}),
+        };
+      }),
+      auth: policy.auth.tokens.length > 0 ? 'token' : 'none',
+      transport: 'plain-http',
+      ...(loopback
+        ? {}
+        : {
+            warning:
+              'plain HTTP on a non-loopback address: terminate TLS in front of this, or the token travels in the clear',
+          }),
+    });
+
+    // Runs until the process is asked to stop.
+    await new Promise<void>((resolve) => {
+      if (context.onShutdown === undefined) return;
+      context.onShutdown(resolve);
+    });
+    await endpoint.close();
     await gateway.close();
-    throw new CliError(`serve failed to bind ${host}:${port}: ${messageOf(error)}`, {
-      exitCode: EXIT.runtime,
-      cause: error,
-    });
+    out('serve_stopped', { servers: definitions.map((definition) => definition.name) });
+    return EXIT.ok;
+  } finally {
+    // The records since the last periodic checkpoint go out under a published head, then
+    // the log is free. Every request has finished by now, so nothing writes after this.
+    try {
+      audit?.finalCheckpoint();
+    } finally {
+      opened?.lock.release();
+    }
   }
-
-  const probed = await gateway.probe();
-  const shownHost = endpoint.host.includes(':') ? `[${endpoint.host}]` : endpoint.host;
-  out('serve_started', {
-    host: endpoint.host,
-    port: endpoint.port,
-    servers: definitions.map((definition) => {
-      const probe = probed.find((entry) => entry.server === definition.name);
-      return {
-        name: definition.name,
-        url: `http://${shownHost}:${endpoint.port}/mcp/${definition.name}`,
-        upstream: 'url' in definition.target ? 'http' : 'stdio',
-        defined: definition.source,
-        upstreamEra: probe?.era ?? 'unavailable',
-        ...(probe?.reason !== undefined ? { upstreamNote: probe.reason } : {}),
-      };
-    }),
-    auth: policy.auth.tokens.length > 0 ? 'token' : 'none',
-    transport: 'plain-http',
-    ...(loopback
-      ? {}
-      : {
-          warning:
-            'plain HTTP on a non-loopback address: terminate TLS in front of this, or the token travels in the clear',
-        }),
-  });
-
-  // Runs until the process is asked to stop.
-  await new Promise<void>((resolve) => {
-    if (context.onShutdown === undefined) return;
-    context.onShutdown(resolve);
-  });
-  await endpoint.close();
-  await gateway.close();
-  out('serve_stopped', { servers: definitions.map((definition) => definition.name) });
-  return EXIT.ok;
 }

@@ -6,6 +6,7 @@
  * apply, so this is the command that catches it before an incident does.
  */
 import { compilePolicy, type GuardPolicy } from '@tunedness/mcpguard-core';
+import { DEFAULT_AUDIT_DIR, SERVE_AUDIT_FILE } from '../audit-writer.js';
 import { loadPolicy } from '../config.js';
 import { EXIT } from '../errors.js';
 import { type CliContext, writeLines } from '../io.js';
@@ -48,7 +49,7 @@ export function runValidate(context: CliContext, argv: readonly string[]): numbe
     `mode: ${p.mode}`,
     `scan: action=${p.scan.default.action} flag_at=${p.scan.default.flag_at} block_at=${p.scan.default.block_at}`,
     `pii: ${p.pii.enabled ? `on (${p.pii.profile === 'health' ? 'profile=health, ' : ''}strict_checksum=${p.pii.strict_checksum})` : 'off'}`,
-    `audit: ${p.audit.enabled ? `on → ${p.audit.path}` : 'off'}`,
+    `audit: ${p.audit.enabled ? `on → ${auditPathLabel(p)}` : 'off'}`,
     ...(p.audit.enabled
       ? [`checkpoint: every ${p.audit.checkpoint_every} → ${checkpointLabel(p)}`]
       : []),
@@ -58,4 +59,12 @@ export function runValidate(context: CliContext, argv: readonly string[]): numbe
     'policy is valid.',
   ]);
   return EXIT.ok;
+}
+
+/** The log path, or where each command puts it when the policy leaves it out. */
+function auditPathLabel(policy: GuardPolicy): string {
+  return (
+    policy.audit.path ??
+    `${DEFAULT_AUDIT_DIR}/audit-<server>.jsonl (wrap), ${DEFAULT_AUDIT_DIR}/${SERVE_AUDIT_FILE} (serve)`
+  );
 }

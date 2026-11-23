@@ -171,7 +171,11 @@ describe('what serve refuses to start on', () => {
     const first = context(['--port', '0', '--', 'node', ECHO]);
     const running = run(first.ctx);
     const started = await startedLine(first.stderr);
-    const second = context(['--port', String(started.port), '--', 'node', ECHO]);
+    // The first holds the default audit log; the second is here for the port, not the log.
+    const second = context(
+      ['--port', String(started.port), '--', 'node', ECHO],
+      'version: 1\naudit:\n  enabled: false\n',
+    );
     expect(await run(second.ctx)).toBe(EXIT.runtime);
     expect(second.stderr.text).toContain('failed to bind');
     first.stop();

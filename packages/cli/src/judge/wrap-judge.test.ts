@@ -61,7 +61,7 @@ async function open(judge: string): Promise<{ stderr: () => string; records: () 
   return {
     stderr: () => chunks.join(''),
     records: () =>
-      readFileSync(join(where, '.mcpguard', 'audit.jsonl'), 'utf8')
+      readFileSync(join(where, '.mcpguard', 'audit-echo.jsonl'), 'utf8')
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line)),

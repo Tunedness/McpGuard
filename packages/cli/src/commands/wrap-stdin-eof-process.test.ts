@@ -116,7 +116,7 @@ function scenario(name: string, policy = 'version: 1\n'): string {
 
 /** The records of the scenario's audit log. */
 const auditOf = (cwd: string): { seq: number; hash: string }[] =>
-  readFileSync(join(cwd, '.mcpguard', 'audit.jsonl'), 'utf8')
+  readFileSync(join(cwd, '.mcpguard', 'audit-echo.jsonl'), 'utf8')
     .split('\n')
     .filter((line) => line !== '')
     .map((line) => JSON.parse(line) as { seq: number; hash: string });
