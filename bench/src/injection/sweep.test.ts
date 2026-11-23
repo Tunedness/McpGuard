@@ -11,6 +11,9 @@ import { metricsAt, partition, sweep } from './sweep.js';
 
 const corpus = generateCorpus();
 
+/** Every Nth corpus item is replayed by the axis-shape test; see that test. */
+const SWEEP_SAMPLE_STRIDE = 8;
+
 describe('replay', () => {
   it('misses the signature-based attacks under an empty ruleset', () => {
     // The structural detectors — unicode, exfil, anomaly — need no rules and
@@ -44,8 +47,20 @@ describe('metrics', () => {
   });
 
   it('sweeps the whole primary axis', () => {
-    const grid = sweep(corpus, EMPTY_RULESET);
+    // The assertions below are about the grid's shape (its first and last
+    // operating points), which does not depend on how many items are replayed.
+    // `sweep()` replays the whole corpus once per operating point (31 times), so
+    // on the full corpus this one test cost ~2 s alone and several times that
+    // under coverage with every other project's workers running, which is what
+    // tipped it over vitest's 5 s default. A stride sample keeps both labels and
+    // every family represented at a fraction of the work. Full-corpus sweep
+    // behaviour is gated by `bench:injection` (the bench.yml results diff), not
+    // by this test.
+    const sample = corpus.filter((_, index) => index % SWEEP_SAMPLE_STRIDE === 0);
+    const grid = sweep(sample, EMPTY_RULESET);
 
+    // 20, 22, ..., 80 in steps of 2.
+    expect(grid).toHaveLength(31);
     expect(grid[0]?.flagAt).toBe(20);
     expect(grid[grid.length - 1]?.flagAt).toBe(80);
   });
