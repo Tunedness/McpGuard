@@ -27,6 +27,7 @@ const MAIN = join(HERE, '..', '..', 'dist', 'main.js');
 const FIXTURES = join(HERE, '..', 'testing', 'fixtures');
 const ECHO = join(FIXTURES, 'echo-server.mjs');
 const CRASH = join(FIXTURES, 'crash-server.mjs');
+const SLOW = join(FIXTURES, 'slow-server.mjs');
 
 /** The longest `wrap` may take to leave once its client has gone. */
 const LEAVE_WITHIN_MS = 15_000;
@@ -101,8 +102,9 @@ const alive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // Only "no such process" is gone: EPERM means it exists and is not ours to signal.
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 };
 
@@ -178,6 +180,14 @@ async function runWrap(options: {
   input: string[];
   closeStdin: boolean;
   stubborn?: boolean;
+  /**
+   * Instead of the client going away, the operator stops the process: this signal is sent
+   * once the last request has been answered (or, with `inFlight`, once the slow server has
+   * a call it has not answered yet), and each one in `followedBy` follows, 20 ms apart.
+   */
+  signal?: NodeJS.Signals;
+  followedBy?: NodeJS.Signals[];
+  inFlight?: boolean;
 }): Promise<Run> {
   const hook = preload(options.cwd, { stubborn: options.stubborn === true });
   const child = spawn(
@@ -211,8 +221,31 @@ async function runWrap(options: {
 
   // One write per frame, so the client's end of stdin can fall anywhere after.
   for (const line of options.input) child.stdin.write(line);
-  const startedAt = Date.now();
   if (options.closeStdin) child.stdin.end();
+  if (options.signal !== undefined) {
+    // Either the call is answered, so the child is up and the record is on disk, or the
+    // call has reached the slow server and is still unanswered: the signal lands on a
+    // session that has something to settle.
+    const ready = (): boolean =>
+      options.inFlight === true
+        ? existsSync(join(options.cwd, 'slow.started'))
+        : stdout.includes('"id":2');
+    for (let waited = 0; !ready() && waited < 10_000; waited += 25) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (!ready()) {
+      child.kill('SIGKILL');
+      throw new Error(`the call never got where the signal was to be sent\nstderr: ${stderr}`);
+    }
+  }
+  const startedAt = Date.now();
+  if (options.signal !== undefined) {
+    child.kill(options.signal);
+    for (const next of options.followedBy ?? []) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      child.kill(next);
+    }
+  }
 
   const timeout = new Promise<'timeout'>((resolve) =>
     setTimeout(() => resolve('timeout'), LEAVE_WITHIN_MS),
@@ -222,7 +255,7 @@ async function runWrap(options: {
   if (outcome === 'timeout') {
     child.kill('SIGKILL');
     throw new Error(
-      `wrap did not leave within ${LEAVE_WITHIN_MS} ms of its client going away\nstderr: ${stderr}`,
+      `wrap did not leave within ${LEAVE_WITHIN_MS} ms of its client going away or being signalled\nstderr: ${stderr}`,
     );
   }
   // The child must be gone by the time wrap is; give the OS a moment to reap it.
@@ -402,6 +435,162 @@ describe('the checkpoint a session ends with', () => {
     } finally {
       listener.close();
     }
+  }, 40_000);
+});
+
+describe('wrap when the operator stops it with a signal', () => {
+  // The proof that a child is gone is its pid (`alive`): `pgrep` cannot read the process
+  // table everywhere these tests run, and a check that passes where it cannot look proves
+  // nothing.
+  const settled = (cwd: string, run: Run): void => {
+    expect(run.code).toBe(0);
+    expect(run.signal).toBeNull();
+    expect(run.childPid).toBeDefined();
+    expect(alive(run.childPid as number)).toBe(false);
+    // The log is free again, and what it holds is covered by a published head.
+    expect(existsSync(join(cwd, '.mcpguard', 'audit-echo.jsonl.lock'))).toBe(false);
+    const records = auditOf(cwd);
+    expect(records).toHaveLength(1);
+    expect(checkpointsIn(run.stderr)).toEqual([{ seq: 0, head: records[0]?.hash }]);
+    const result = verify(cwd);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('audit chain intact');
+  };
+
+  it.each(['SIGTERM', 'SIGINT'] as const)(
+    '%s: a child that ignores the end of its stdin is stopped, the lock is released, the last checkpoint is out, and the exit is 0',
+    async (signal) => {
+      const cwd = scenario(`signal-${signal}`);
+      // stdin stays open: only the signal ends this run.
+      const run = await runWrap({
+        cwd,
+        server: ECHO,
+        input: messages('legacy'),
+        closeStdin: false,
+        stubborn: true,
+        signal,
+      });
+
+      expect(run.elapsedMs).toBeLessThan(LEAVE_WITHIN_MS);
+      expect(textOf(run.frames.find((frame) => frame.id === 2))).toBe('hello');
+      expect(run.stderr).toContain('"event":"shutdown_requested"');
+      settled(cwd, run);
+    },
+    40_000,
+  );
+
+  it('SIGTERM in the modern era ends the same way', async () => {
+    const cwd = scenario('signal-modern');
+    const run = await runWrap({
+      cwd,
+      server: ECHO,
+      input: messages('modern'),
+      closeStdin: false,
+      stubborn: true,
+      signal: 'SIGTERM',
+    });
+
+    settled(cwd, run);
+  }, 40_000);
+
+  it.each(['legacy', 'modern'] as const)(
+    '%s: a call in flight when SIGTERM arrives is still answered to the client',
+    async (era) => {
+      const cwd = scenario(`signal-in-flight-${era}`);
+      // The server answers 2 s after the call reached it; the signal comes in between.
+      const run = await runWrap({
+        cwd,
+        server: SLOW,
+        input: messages(era, 'slow', { ms: 2_000 }),
+        closeStdin: false,
+        stubborn: true,
+        signal: 'SIGTERM',
+        inFlight: true,
+      });
+
+      expect(textOf(run.frames.find((frame) => frame.id === 2))).toBe('late answer');
+      expect(run.stderr).not.toContain('still unanswered');
+      settled(cwd, run);
+    },
+    40_000,
+  );
+
+  it('a second signal does not wait out the stop sequence: the child is killed and wrap leaves at once', async () => {
+    const cwd = scenario('signal-twice');
+    const run = await runWrap({
+      cwd,
+      server: ECHO,
+      input: messages('legacy'),
+      closeStdin: false,
+      stubborn: true,
+      signal: 'SIGTERM',
+      followedBy: ['SIGTERM'],
+    });
+
+    expect(run.stderr).toContain('"event":"shutdown_forced"');
+    expect(run.stderr).not.toContain('the wrapped server closed its connection');
+    // One signal takes the SDK's 2 s of waiting for the child to leave by itself.
+    expect(run.elapsedMs).toBeLessThan(1_500);
+    settled(cwd, run);
+  }, 40_000);
+
+  it('a SIGINT followed by a SIGTERM is two requests, not one', async () => {
+    const cwd = scenario('signal-mixed');
+    const run = await runWrap({
+      cwd,
+      server: ECHO,
+      input: messages('legacy'),
+      closeStdin: false,
+      stubborn: true,
+      signal: 'SIGINT',
+      followedBy: ['SIGTERM'],
+    });
+
+    expect(run.stderr).toContain('"event":"shutdown_forced"');
+    expect(run.elapsedMs).toBeLessThan(1_500);
+    settled(cwd, run);
+  }, 40_000);
+
+  it('a third and fourth signal do not end wrap with its child still running', async () => {
+    const cwd = scenario('signal-thrice');
+    const run = await runWrap({
+      cwd,
+      server: ECHO,
+      input: messages('legacy'),
+      closeStdin: false,
+      stubborn: true,
+      signal: 'SIGINT',
+      followedBy: ['SIGINT', 'SIGINT', 'SIGTERM'],
+    });
+
+    // Not `signal: SIGINT`: the process left by itself, after its child.
+    expect(run.elapsedMs).toBeLessThan(1_500);
+    settled(cwd, run);
+  }, 40_000);
+
+  it('a second signal during a call that will not be answered kills the child and ends the wait for it', async () => {
+    const cwd = scenario('signal-in-flight-forced');
+    // The call would take 30 s, and the drain would wait 10 s for it.
+    const run = await runWrap({
+      cwd,
+      server: SLOW,
+      input: messages('legacy', 'slow', { ms: 30_000 }),
+      closeStdin: false,
+      stubborn: true,
+      signal: 'SIGTERM',
+      followedBy: ['SIGTERM'],
+      inFlight: true,
+    });
+
+    expect(run.stderr).toContain('"event":"shutdown_forced"');
+    // The child was killed by wrap itself: that is not the wrapped server going away.
+    expect(run.stderr).not.toContain('the wrapped server closed its connection');
+    expect(run.elapsedMs).toBeLessThan(5_000);
+    expect(run.code).toBe(0);
+    expect(run.signal).toBeNull();
+    expect(alive(run.childPid as number)).toBe(false);
+    expect(existsSync(join(cwd, '.mcpguard', 'audit-echo.jsonl.lock'))).toBe(false);
+    expect(verify(cwd).status).toBe(0);
   }, 40_000);
 });
 

@@ -249,6 +249,8 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
         ),
     });
 
+    // Armed before anything is spawned, so a signal during start is not lost.
+    const stops = stopRequests(context);
     try {
       wrap = await wrapStdioServer({
         command: parsed.command,
@@ -260,12 +262,41 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
             `[mcpguard] ${JSON.stringify({ event: 'error', message: error.message })}\n`,
           ),
       });
-      // Runs until the client goes away (stdin ends) or the wrapped server does.
-      await wrap.closed;
-      // Returns once the child is stopped, so the exit code is not reported while
-      // the server is still running.
-      await wrap.close();
-      // A client that hangs up is the normal end; a server that vanished is not.
+      // Runs until the client goes away (stdin ends), the wrapped server does, or the
+      // operator stops the process (SIGINT/SIGTERM).
+      const stoppedBySignal = await Promise.race([
+        wrap.closed.then(() => false),
+        stops.first.then(() => true),
+      ]);
+      if (stoppedBySignal) {
+        context.stderr.write(
+          `[mcpguard] ${JSON.stringify({ event: 'shutdown_requested', session: sessionId })}\n`,
+        );
+      }
+      // The answers already owed go out first, as when the client hangs up; then the
+      // child is stopped, and this returns once it is, so the exit code is not reported
+      // while the server is still running. A second stop request runs out of patience:
+      // the child is killed, which also ends the wait for a call it was still answering.
+      // Further requests change nothing, and none falls back to the default that would
+      // end this process with the child still running.
+      const handle = wrap;
+      let stopped = false;
+      void stops.second.then(() => {
+        if (stopped) return;
+        context.stderr.write(
+          `[mcpguard] ${JSON.stringify({ event: 'shutdown_forced', session: sessionId })}\n`,
+        );
+        handle.kill();
+      });
+      try {
+        await handle.drain();
+        await handle.close();
+      } finally {
+        stopped = true;
+      }
+      // A stop the operator asked for is a normal end, as is a client that hangs up; a
+      // server that vanished is not.
+      if (stoppedBySignal) return EXIT.ok;
       return wrap.endedBy() === 'upstream' ? EXIT.runtime : EXIT.ok;
     } catch (error) {
       throw new CliError(`wrap failed: ${messageOf(error)}`, {
@@ -281,6 +312,40 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
       opened?.lock.release();
     }
   }
+}
+
+/**
+ * The operator's requests to stop, as two promises: `first` settles on the first
+ * SIGINT/SIGTERM, `second` on the next. `onShutdown` listeners are one-shot, so every
+ * request arms a fresh one: a later request must never find no listener, because the
+ * default for a signal is to end the process with the child still running. One signal
+ * can reach several of the listeners left behind (they sit on both signals); they run
+ * in the same emit, so those calls are counted as the one request they are.
+ */
+function stopRequests(context: CliContext): { first: Promise<void>; second: Promise<void> } {
+  let requests = 0;
+  let counting = true;
+  let settleFirst: () => void = () => {};
+  let settleSecond: () => void = () => {};
+  const first = new Promise<void>((resolve) => {
+    settleFirst = resolve;
+  });
+  const second = new Promise<void>((resolve) => {
+    settleSecond = resolve;
+  });
+  const onStop = (): void => {
+    if (!counting) return;
+    counting = false;
+    setImmediate(() => {
+      counting = true;
+    });
+    requests += 1;
+    if (requests === 1) settleFirst();
+    else if (requests === 2) settleSecond();
+    context.onShutdown?.(onStop);
+  };
+  context.onShutdown?.(onStop);
+  return { first, second };
 }
 
 /** The slice of the downstream `Server` the identity ladder reads. */

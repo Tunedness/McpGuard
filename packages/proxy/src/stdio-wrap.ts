@@ -112,6 +112,20 @@ export interface WrapHandle {
    * then terminated, then killed, each after a short wait.
    */
   close(): Promise<void>;
+  /**
+   * Lets the answers already owed go out, then closes the downstream, without
+   * ending the upstream: the first half of a stop the caller asked for, to be
+   * followed by {@link WrapHandle.close}. Waits at most the drain timeout for
+   * requests that are never answered, as the end of the client's input does.
+   */
+  drain(): Promise<void>;
+  /**
+   * Kills every upstream child now, without asking: what is left of a stop the
+   * caller has run out of patience for. A request still waiting for one of them
+   * is answered with an error, so {@link WrapHandle.drain} does not wait out its
+   * timeout. Does nothing for a child that is already gone.
+   */
+  kill(): void;
 }
 
 /**
@@ -338,10 +352,19 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
    */
   const opened = new Set<Client>();
   const closings = new Map<Client, Promise<void>>();
+  // The pid of each child that is running. The transport forgets its process the
+  // moment it starts closing, so the pid is kept here; it is dropped as soon as the
+  // child is known to be gone, so `kill` never signals a pid that has been reused.
+  const childPids = new Map<Client, number>();
+  // Children `kill` ended: their going away is ours, not the wrapped server's own.
+  const killed = new Set<Client>();
   const closeUpstream = (client: Client): Promise<void> => {
     let closing = closings.get(client);
     if (closing === undefined) {
-      closing = client.close().catch(report);
+      closing = client
+        .close()
+        .catch(report)
+        .finally(() => childPids.delete(client));
       closings.set(client, closing);
     }
     return closing;
@@ -349,12 +372,15 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
 
   /**
    * Lets answers already owed go out, then closes the downstream. Once: the end
-   * of the input, its `close` that follows it, and the upstream going away can
-   * all ask for this, and the first to ask is the reason and the only run.
+   * of the input, its `close` that follows it, the upstream going away and the
+   * caller's own `drain` can all ask for this, and the first to ask is the only run.
    */
   let ending: Promise<void> | undefined;
   const endDownstream = (reason: WrapEnd): Promise<void> => {
     endedBy ??= reason;
+    return drainDownstream();
+  };
+  const drainDownstream = (): Promise<void> => {
     ending ??= (async () => {
       const unanswered = await observer.drain(drainTimeoutMs);
       if (unanswered > 0) {
@@ -410,11 +436,13 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
     }
 
     opened.add(client);
+    if (transport.pid !== null) childPids.set(client, transport.pid);
     // The wrapped server going away on its own ends the session: a proxy with
     // nothing behind it only answers every call with an error. Closing it
-    // ourselves goes through `closeUpstream`, which is what tells the two apart.
+    // ourselves goes through `closeUpstream`, or `kill`, which is what tells the two apart.
     client.onclose = () => {
-      if (closings.has(client)) return;
+      childPids.delete(client);
+      if (closings.has(client) || killed.has(client)) return;
       report(new Error('the wrapped server closed its connection; ending the session'));
       endDownstream('upstream').catch(report);
     };
@@ -465,6 +493,21 @@ export async function wrapStdioServer(options: WrapOptions): Promise<WrapHandle>
     current: () => live,
     closed: observer.closed,
     endedBy: () => endedBy,
+    drain: () => {
+      input?.off('end', onInputEnd);
+      input?.off('close', onInputEnd);
+      return drainDownstream();
+    },
+    kill: () => {
+      for (const [client, pid] of childPids) {
+        killed.add(client);
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already gone, which is what was asked for.
+        }
+      }
+    },
     close: async () => {
       input?.off('end', onInputEnd);
       input?.off('close', onInputEnd);
