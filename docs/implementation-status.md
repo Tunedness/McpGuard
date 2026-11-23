@@ -24,6 +24,13 @@ ile `patch` olarak not edildi.
 **Faz 30 (`wrap` stdin EOF'ta kapanır) bitti:** istemci stdin'i kapatınca `wrap` artık çıkıyor, çocuğu da kapatıyor;
 upstream kendiliğinden ölürse `wrap` de 70 ile çıkıyor (bölüm aşağıda). `.changeset/wrap-stdin-eof.md` ile `patch`.
 
+**Kapanış ve sağlamlık planı (v0.2.0 sonrası, Faz 02–06) bitti:** tek yazar kilidi ve süreç başına audit yolu,
+`wrap`'in sinyalde temiz kapanışı, yarıda kesilen `tools/call`'ın audit'e yazılması, gateway'in istek URL'ini
+`Host`'tan kurmaması ve bir testin zaman aşımı payı (bölüm "Kapanış ve sağlamlık planı" aşağıda). Faz 02
+(`audit.path` varsayılanı, ortak yolda ret) ve Faz 04 (core'da `call_interrupted`) `minor` changeset taşır. Faz 03'ün
+sinyal davranışı için henüz changeset yok; v0.2.x sürümünden önce bir `patch` notu eklenmeli. Faz 29 ve 30 bölümlerinin
+"eşzamanlı yazar", "SIGINT/SIGTERM", "serve son checkpoint" ve "yarıda kesilen çağrı" notları bu planla kapandı.
+
 Faz 13, 17 ve 20 yalnız `.ssot` fazlarıydı (ADR-010, ADR-011, ADR-012; kod yok), bu yüzden bu dosyada
 bölümleri yok; kararlar `../.ssot/ADR.md`'de. Faz 24 yalnız doküman: README, paket README'leri, bu dosya
 ve `v0-2-0-p1` changeset'i; koda, teste ve CI'a dokunmadı.
@@ -1696,7 +1703,7 @@ baytı değişmez, dosyanın ortasındaki bozukluğu `audit verify`'ın bulması
   yavaşlatmamak için). Ortadaki bir bozukluk açılışı durdurmaz, `audit verify` onu bulur.
 - **İki süreç aynı anda** aynı dosyaya yazarsa zincir hâlâ çatallanır: her süreç açılışta gördüğü son kayıttan
   devam eder ve araya girenleri bilmez. Bu faz süreçler *ardışık* olduğunda sürekliliği kurar; eşzamanlı yazarlar için
-  dosya kilidi yoktur (ayrı audit dosyası kullanılmalı).
+  dosya kilidi yoktur (ayrı audit dosyası kullanılmalı). *Kapandı: kapanış planı Faz 02 tek yazar kilidini getirdi.*
 - `recordHashHolds` core'a eklemeli bir dışa açma; hash hesabı `verifyChain`'inkiyle aynı iç fonksiyondur.
 
 ---
@@ -1760,6 +1767,7 @@ sayısı 1598 geçti, 3 atlandı (76 dosya).
 
 ### Bilinmesi gerekenler
 
+- *(Kapandı: kapanış planı Faz 03 sinyalde temiz kapanışı, Faz 02 `serve`'ün son checkpoint'ini getirdi; aşağıdaki üç madde o günün durumudur.)*
 - `wrap` SIGINT/SIGTERM'e hâlâ varsayılan Node davranışıyla yanıt verir (`onShutdown` bağlı değil): süreç hemen ölür ve
   çocuk yalnız stdin'inin kapanmasıyla durur; stdin EOF'unu yok sayan bir çocuk sahipsiz kalabilir. Bu faz yalnız stdin EOF'unu ve
   upstream ölümünü kapsadı.
@@ -1798,5 +1806,108 @@ hâlâ yaşayan varsa SIGKILL'lenir ve `FAIL cleanup` basılır. CI'da `pack:smo
 
 - E-posta tanıyıcısı dokümantasyon alan adlarını (`example.com/org/net`, `.test`, `.invalid`, `.localhost`) bilerek maskelemez;
   senaryo bu yüzden başka bir alan adı kullanır.
-- `wrap` kimlik başına ayrı süreçtir ve iki süreç aynı audit dosyasına aynı anda yazarsa zincir çatallanır (Faz 29); senaryo
+- `wrap` kimlik başına ayrı süreçtir ve iki süreç aynı audit dosyasına aynı anda yazarsa zincir çatallanırdı (Faz 29; kapanış planı Faz 02'den beri ikincisi kilitle 70 ile reddedilir); senaryo
   `wrap` süreçlerini art arda açar.
+
+---
+
+## Kapanış ve sağlamlık planı — Faz 02–06 (bitti)
+
+v0.2.0 sonrası kapanış planı (`.ssot/plans/2026-11-22-kapanis-saglamlik/`). Karar: ADR-004'ün 2026-11-22 ve
+2026-11-23 ekleri. Her fazın kod commit'i ve tam raporu plan dizininde; burada devralan kişinin bilmesi gerekenler.
+
+### Faz 02 — Audit yaşam döngüsü
+
+Bir audit dosyasına aynı anda tek süreç yazar. Yazar, zincir kuyruğunu okumadan önce `<audit.path>.lock` dosyasını
+dışlayıcı olarak oluşturur; dosya pid, başlangıç zamanı ve hostname taşır.
+
+```
+packages/cli/src/audit-writer.ts      kilit (openAudit), türetilmiş wrap yolu, resolveAuditPath, finalCheckpoint
+packages/cli/src/commands/wrap.ts     yolu ve kilidi açar; ad yoksa komuttan türetilmiş yol
+packages/cli/src/commands/serve.ts    kilit; kapanışta son checkpoint
+packages/cli/src/commands/audit.ts    `audit verify|show` --server <ad> ya da tek aday
+```
+
+- **Canlı kilit:** aynı hostname'de pid çalışıyorsa açılış `EXIT.runtime` (70) ile durur, dosyaya dokunulmaz, zincir bozuk
+  sayılmaz (`EXIT.integrity` değil). Mesaj çıkış yolunu söyler (kendi `--name`, farklı komut, ya da kilidi sil).
+- **Ölü pid:** kilit devralınır; stderr'e `audit_lock_taken_over` ve `security_event` (`kind: audit_checkpoint`,
+  `action: lock_taken_over`, `evidence: ['audit.lock']`). Devralma `<kilit>.takeover` kuyruğunda tek süreçle yapılır.
+  Kilit kendi pid'imizi taşıyorsa ve bu süreç onu tutmuyorsa eski sayılır (yeniden başlatılmış container).
+- **Başka hostname:** canlılık bilinemez; açılış 70 ile durur ve kilidin elle silinmesini söyler, kendiliğinden devralmaz.
+- Kilit normal kapanışta silinir; `audit.enabled: false` iken kilit yoktur.
+- **Varsayılan yol süreç başınadır** (`audit.path` verilmemişse; şemada varsayılansız): `wrap --name <ad>` →
+  `.mcpguard/audit-<ad>.jsonl` (ad `[^A-Za-z0-9._-]` → `_`, 64 karakter), adsız `wrap` →
+  `.mcpguard/audit-<taban>-<hash8>.jsonl` (taban: komutun ya da başlatıcıysa ilk betik argümanının taban adı; `hash8`: tam
+  argv'nin sha256'sının ilk 8 hex karakteri; yol açılışta stderr'e yazılır), `serve` → `.mcpguard/audit.jsonl`.
+  Türetme yalnız dosya adını etkiler; sunucu adı kural ve kayıtlarda `server` kalır. Açıkça verilmiş ortak yolda kilit sert reddeder.
+  `init` şablonu yolu yazmaz, varsayılanı yorum olarak gösterir.
+- `serve` kapanışta `wrap` gibi son `audit_checkpoint` satırını yayınlar (`AuditWriter.finalCheckpoint()`).
+- `audit verify|show`: `--server <ad>` (adlı wrap'in logu), yol argümanı, ya da `.mcpguard/` altında tek log varsa bayraksız.
+
+### Faz 03 — `wrap` sinyalde temiz kapanır
+
+İlk SIGINT/SIGTERM: cevap bekleyenler boşaltılır (en fazla drain zaman aşımı, 10 sn), upstream child nazik → zorla
+durdurulur, son checkpoint yayınlanır, kilit bırakılır, çıkış 0. İkinci sinyal child'ı SIGKILL'ler ve bekleyen çağrının
+beklemesini de bitirir; sonraki sinyaller no-op (dinleyiciler her istekte yeniden kurulur, Node varsayılanına düşülmez).
+`WrapHandle` geriye uyumlu genişledi: `drain()` ve `kill()` (`close()` aynı). `kill()` ile öldürülen child `endedBy`'ı
+`'upstream'` yapmaz, yani zorla durdurma `EXIT.runtime` olmaz. Gerçek süreç testleri `wrap-stdin-eof-process.test.ts` içinde.
+
+- Sinyal kilitten önce (`wrap.ts` `openAudit`) gelirse varsayılan kapanış olur, geride iz kalmaz. Kilit alındıktan sonra ama
+  `stopRequests` kurulmadan gelirse (`wrap.ts` `openAudit` ile `stopRequests` çağrısı arası: judge ve kapıların
+  kurulumu; upstream bu pencerede başlatılmaz, `stopRequests` onu başlatan `wrapStdioServer`'dan önce kurulur) varsayılan
+  kapanış kilidi bırakır; sonraki açılış ölü pid'i devralır.
+- Üçüncü ve sonraki sinyaller hiçbir şey değiştirmez; süreç Node varsayılanıyla ölüp çocuğu sahipsiz bırakmaz.
+- `kill()` yalnız doğrudan child'a sinyal gönderir; `npx` gibi sarmalayıcıların torunları bu yoldan durmaz (öncesinde de böyleydi).
+- Changeset yok: v0.2.x sürümünden önce bir `patch` notu eklenmeli.
+
+### Faz 04 — Yarıda kesilen `tools/call` audit'e yazılır
+
+`onCall`'da `forward()` ya da sonraki tarama/judge adımı hata atarsa çağrı izsiz kalmaz: `kind: tool_call`,
+`action: error`, `findings: ["call.<neden>"]` (`cancelled | timeout | connection_closed | upstream_error |
+forward_failed | scan_failed`), `maskedContent: {"reason":"..."}` ve boş içeriğin anahtarlı parmak izi. Ayrıca
+`security_event` (`kind: call_interrupted`, `action: error`) ve stderr'e `call_interrupted` gider. Hata mesajı yazılmaz;
+özgün hata istemciye aynen döner. Audit kaydı önce yazılır; stderr/telemetri hataları ayrı adlarla bildirilir
+(`telemetry_emit_failed`, `notify_failed`), audit yazımının kendi hatası `audit_write_failed`.
+
+```
+packages/cli/src/runtime.ts           onCall: kesilen çağrıyı kaydeder
+packages/core/src/domain/events.ts    SecurityEventKind'e `call_interrupted` (toplamsal union)
+packages/core/src/audit/record.ts     yorum
+```
+
+- İstemci iptali SDK'da `REQUEST_TIMEOUT` koduyla gelir; zaman aşımı daima `data` taşıdığından `data`'sız olan `cancelled`,
+  `data`'lı olan `timeout` yazılır. `connection_closed` hem upstream bağlantısının kopmasını hem çağıranın kendi
+  bağlantısının kapanmasını kapsar.
+- Kayıt biçimi, zincir hash'i ve `audit verify` değişmedi; `action` düz `string` olduğundan eski loglar geçerli kalır.
+- ADR'lik: audit `action` kapalı küme değil; `error` yeni değer, neden `findings` içinde `call.<neden>`.
+- **Kapsam dışı:** `onRead` (`resources/read`) aynı boşluğa sahip; kesilirse audit'e yazılmaz.
+- Core için changeset `minor`.
+
+### Faz 05 — Gateway istek URL'i `Host`'tan kurulmaz
+
+`node-http.ts` istek URL'ini soketin bağlı olduğu adresten kurar (IPv6 köşeli parantezli); `Host` başlığı aynen başlık kalır ve
+gateway'in host doğrulaması onu denetler. Önceden `Host: h:port/mcp/x#` yönlendirilen yolu istek hedefinden ayırabiliyordu
+(14 Kasım planı güvenlik incelemesi). URL kurulamayan `Host` artık transport'ta 400 değil, host doğrulamasında 403 ile reddedilir.
+`//host` biçiminde bir hedef yol olarak kalır. Gateway yalnız `url.pathname` kullanır. Testler: `packages/proxy/src/node-http.test.ts`.
+SDK doğrulayıcısı `Host: 127.0.0.1:PORT/mcp/b#` değerini hostname'e indirgeyip kabul eder; yönlendirme etkilenmediği için
+bu faz o sertleştirmeyi yapmadı.
+
+### Faz 06 — Sweep testinin zaman aşımı payı
+
+`bench/src/injection/sweep.test.ts` axis testi artık korpusun her 8. öğesini tarar (31 nokta × tam korpus ~2,1 sn → ~0,27 sn;
+korpus 700 öğe: 12 pozitif ×25, 10 negatif ×40). Coverage ve yük altında 5 sn vitest zaman aşımına düşme riski kapandı.
+Latency/injection eşikleri ve kapı değişmedi; tam korpus kapısı `bench:injection` results diff'idir. Baseline'da hata bu
+makinede yeniden üretilemedi (2,1 sn); düşüş daha yüklü ortamda görülüyordu, bu yüzden iyileşme süre payıyla kanıtlandı.
+
+### Bilinmesi gerekenler
+
+- Kilit tek host içindir. Paylaşılan volume'da replica başına ayrı `audit.path` verilmeli; yeniden oluşturulan container
+  (hostname değişir) elle silinecek kilit bırakır.
+- Takeover kuyruğu (`<kilit>.takeover`) bir çökmeyle artakalırsa: sahibi aynı host'ta ölüyse kendiliğinden silinir ve devralma
+  sürer; başka host'a aitse ya da okunamıyorsa hemen, sahibi yaşıyor görünüyorsa ~2 sn bekledikten sonra ret ve elle silme ipucu çıkar.
+- Çökme ile açılış eşzamanlı çakışırsa kilit devralma temizliği atomik değildir; çok düşük olasılıklı çatal `audit verify`
+  ile yakalanır. Kullanıcı kararıyla kabul edildi.
+- Eski `.mcpguard/audit.jsonl` kullanan `wrap` kurulumları yeni yolda yeni zincir başlatır; eski dosya yol verilerek doğrulanır.
+- `audit verify --server` türetilmiş (adsız) log'u bulmaz; birden çok log varsa yol verilir (hata mesajı listeler).
+- Kilit devralma için ayrı bir `SecurityEventKind` yok; istenirse core `events.ts` ve OTLP eşlemesiyle ayrı iş.
+- Paralel koşan fazlarda vitest coverage dizini çakışır; kapıyı eşzamanlı koşarken `--coverage.reportsDirectory` ayrı verilmeli.

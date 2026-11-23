@@ -46,8 +46,12 @@ own traffic, then tighten (`mode: enforce`).
 ### 2. Put the guard in front of one server
 
 ```sh
-node packages/cli/dist/main.js wrap -- node your-mcp-server.mjs
+node packages/cli/dist/main.js wrap --name files -- node your-mcp-server.mjs
 ```
+
+`--name` is the name the server goes by in the rules and in the log. With several
+servers, give each its own: it also decides which audit log each one writes to (see
+[The audit log's lifecycle](#the-audit-logs-lifecycle)).
 
 ### 3. Point your MCP client at it
 
@@ -92,9 +96,14 @@ existing log when they start and carry on from it, so one log file holds one
 chain however many sessions wrote to it. If that last line cannot be trusted (cut
 off, not JSON, or its own hash does not hold) the start-up stops with exit code 5
 and leaves the file untouched; run `audit verify` on it, then move or archive it
-to begin a new log. Two processes writing **the same file at the same time** fork
-the chain, because there is no file lock: give each concurrent process its own
-`audit.path`.
+to begin a new log. Only one process writes a log at a time, and a second one is
+refused; see [The audit log's lifecycle](#the-audit-logs-lifecycle).
+
+`audit verify` and `audit show` find the log with `--server <name>` (a `wrap`
+started with `--name`), with the path as an argument, or on their own when there is
+just one log under `.mcpguard/` (relative to the policy file's directory, not the
+current one). When the policy sets `audit.path`, that path is the log and `--server`
+is refused as a usage error (exit code 2).
 
 ## What it does
 
@@ -245,6 +254,9 @@ policy as `servers.<name>.upstream` (`{ url }` or `{ command, args }`).
   and the body, upstream response and in-flight request limits are on. Binding
   anywhere but loopback refuses to start (exit code 3) without `auth.tokens` and
   `http.allowed_hosts` in the policy.
+- **The request URL is not built from `Host`.** The gateway builds it from the address
+  the socket is bound to; the `Host` header stays a header, and the Host check is what
+  decides about it. A `Host` that cannot be parsed is refused there.
 - **Identity is a bearer token.** `auth.tokens` holds the SHA-256 of each token with
   the identity it stands for; with tokens defined a request without a valid one gets
   `401`. The token is never written to a log.
@@ -263,8 +275,8 @@ policy as `servers.<name>.upstream` (`{ url }` or `{ command, args }`).
 
 `audit.checkpoint_to` sends the audit chain's head out of the process, so a log
 rewritten from the start can be told from the original. This holds for a chain
-written by one process at a time (see step 7 of the Quickstart for the concurrent
-case). `stderr` is the default.
+written by one process at a time (see
+[The audit log's lifecycle](#the-audit-logs-lifecycle)). `stderr` is the default.
 `syslog` sends an RFC 5424 line to `audit.syslog.target`, which is **required**
 and has no default:
 
@@ -281,6 +293,74 @@ socket; `/dev/log` is a datagram socket Node cannot open.) For every transport a
 failure never stops a call and is never silent: each checkpoint that was refused,
 dropped or not delivered is written to stderr as `checkpoint_error` and emitted as a
 `security_event`. `validate` and start-up refuse a syslog policy with no target.
+
+## The audit log's lifecycle
+
+**One writer at a time.** A process that writes an audit log first takes
+`<audit.path>.lock`, created exclusively; the file holds its pid, its start time and
+its host name. Two writers would fork the hash chain, so a second process is refused:
+
+- A lock held by a running process stops the start-up with exit code 70, before the
+  upstream is started or a port is opened. The chain is not broken, so this is not
+  exit code 5. The message names the way out.
+- A lock whose process is gone (on the same host) is taken over. The takeover is
+  written to stderr as `audit_lock_taken_over` and emitted as a `security_event`.
+- The lock is released on a normal shutdown. With `audit.enabled: false` there is none.
+- The check is **per host**. A lock written on another host, or by a container that was
+  recreated (its host name changed), cannot be proven stale: the start-up stops with
+  exit code 70 and asks you to delete the lock file by hand. On a volume shared between
+  replicas, give each replica its own `audit.path`.
+- One narrow window is left: if a process crashes in the middle of taking over a dead
+  lock and two start-ups then find the leftovers at the same instant, the chain can
+  fork. `audit verify` finds it.
+
+**Where the log goes.** Unless the policy sets `audit.path`, the path is the process's
+own:
+
+| Process | Default path |
+| --- | --- |
+| `wrap --name <name>` | `.mcpguard/audit-<name>.jsonl` |
+| `wrap` without `--name` | `.mcpguard/audit-<command>-<hash8>.jsonl` |
+| `serve` | `.mcpguard/audit.jsonl` |
+
+Without `--name`, `<command>` is the base name of the upstream command (or of its first
+script argument, for `node server.mjs`) and `<hash8>` is the first 8 hex characters of
+the SHA-256 of the whole argument list; the path is written to stderr at start-up. Only
+the file name is derived: the server is still called `server` in the rules and the
+records. The same command started twice lands on the same file, and the lock refuses the
+second. `audit verify --server <name>` does not find a derived log: give its path, or
+leave it out when it is the only log. An `audit.path` the policy sets is shared by every
+process that reads that policy, and the lock refuses all but one of them. `init` does not
+write the path; it shows the default as a comment.
+
+**Stopping `wrap`.** On the first SIGINT or SIGTERM, `wrap` finishes the answers it
+already owes the client (for at most 10 seconds), stops the wrapped server (politely
+first, then by force), publishes the last checkpoint, releases the lock and exits 0. A
+second signal kills the wrapped server at once and ends the wait; later ones change
+nothing. A client that hangs up ends the session the same way. If the wrapped server
+itself dies, `wrap` exits 70. `serve` also publishes a final checkpoint when it shuts
+down. A process that wrote no record publishes none.
+
+**A call that did not finish is still recorded.** When a `tools/call` ends without a
+result (the upstream failed, the connection dropped, the client cancelled, the call
+timed out, or scanning failed), the audit log gets a record with `action: error` and
+`findings: ["call.<reason>"]`, where the reason is one of `cancelled`, `timeout`,
+`connection_closed`, `upstream_error`, `forward_failed` or `scan_failed`. The record
+holds the reason and the keyed fingerprint of empty content, never the error message. A
+`security_event` of kind `call_interrupted` and a `call_interrupted` line on stderr go
+with it, and the original error still reaches the client. The record format and
+`audit verify` did not change. `resources/read` is not covered yet.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. |
+| 2 | The command cannot be run as asked: a bad flag, a missing file, a typo. |
+| 3 | A policy file that does not validate. |
+| 4 | A ruleset that does not validate, or whose digest does not match. |
+| 5 | The guarded server changed its manifest, the audit chain is broken, or `scan` found the file flagged or blocked. |
+| 70 | The guarded server or the run itself failed. A `wrap` whose upstream dies exits 70, and so does a start-up refused by the audit lock. |
 
 ## The tier-2 judge (opt-in)
 
@@ -429,6 +509,8 @@ one collector sees one story.
 - **The Tunedness Control Plane.** Policy lives in a file next to each guard; there
   is no central policy, event dashboard or compliance report.
 - **TLS in `serve`.** Plain HTTP only; see above.
+- **Recording an interrupted `resources/read`.** A `tools/call` that ends without a
+  result is written to the audit log; a `resources/read` that does is not.
 - **Detecting names and addresses.** There is no deterministic way to, and the
   tier-1 engine has no model.
 
