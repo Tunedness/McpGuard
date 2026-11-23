@@ -2,7 +2,7 @@ import type { SecurityEvent } from '@tunedness/mcpguard-core';
 import { parseTraceparent } from '@tunedness/mcpguard-proxy';
 import { describe, expect, it } from 'vitest';
 import { toLogRecord, toLogsPayload } from './otlp.js';
-import { NULL_TELEMETRY, OtlpTelemetrySink } from './sink.js';
+import { flushTelemetryAtClose, NULL_TELEMETRY, OtlpTelemetrySink } from './sink.js';
 
 /**
  * The hand-written OTLP path (ADR-007). The record shape is checked because a
@@ -164,6 +164,76 @@ describe('OtlpTelemetrySink', () => {
     expect(reported?.message).toBe('collector down');
   });
 
+  it('flush sends a batch that never filled, once, and has nothing left to send after', async () => {
+    const posted: unknown[] = [];
+    const sink = new OtlpTelemetrySink({
+      service: 'mcpguard',
+      post: async (p) => void posted.push(p),
+      batchSize: 32,
+    });
+    sink.emit(event());
+    sink.emit(event({ kind: 'call_interrupted' }));
+    await sink.flush();
+    expect(posted).toHaveLength(1);
+    await sink.flush();
+    expect(posted).toHaveLength(1);
+  });
+
+  it('flush waits for a post that a full batch started, so a closing process does not outrun it', async () => {
+    let release: () => void = () => {};
+    let arrived = false;
+    const sink = new OtlpTelemetrySink({
+      service: 'mcpguard',
+      post: async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        arrived = true;
+      },
+      batchSize: 1,
+    });
+    sink.emit(event());
+    const flushed = sink.flush();
+    await Promise.resolve();
+    expect(arrived).toBe(false);
+    release();
+    await flushed;
+    expect(arrived).toBe(true);
+  });
+
+  it('flush with a bound aborts the post that has not finished by then, and reports it', async () => {
+    const errors: Error[] = [];
+    const sink = new OtlpTelemetrySink({
+      service: 'mcpguard',
+      // A collector that never answers: the post ends only when the sink gives up on it.
+      post: (_payload, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('gave up')));
+        }),
+      onError: (error) => errors.push(error),
+    });
+    sink.emit(event());
+    const started = Date.now();
+    await sink.flush({ timeoutMs: 100 });
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(errors.map((e) => e.message)).toEqual(['gave up']);
+  });
+
+  it('without a bound, a post is left to finish: a post that runs while the process does is not cut', async () => {
+    let aborted = false;
+    const sink = new OtlpTelemetrySink({
+      service: 'mcpguard',
+      post: async (_payload, signal) => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        aborted = signal?.aborted ?? false;
+      },
+      batchSize: 1,
+    });
+    sink.emit(event());
+    await sink.flush();
+    expect(aborted).toBe(false);
+  });
+
   it('the null sink accepts events and does nothing', () => {
     expect(() => NULL_TELEMETRY.emit(event())).not.toThrow();
   });
@@ -236,5 +306,46 @@ describe('toLogRecord trace context', () => {
       resourceLogs: { scopeLogs: { logRecords: { traceId?: string }[] }[] }[];
     };
     expect(payload.resourceLogs[0]?.scopeLogs[0]?.logRecords[0]?.traceId).toBe('c'.repeat(32));
+  });
+});
+
+describe('flushTelemetryAtClose', () => {
+  it('lets the checkpoint sink settle before the batch is taken, so the event its failure raises leaves with it', async () => {
+    const posted: { records: number }[] = [];
+    const sink = new OtlpTelemetrySink({
+      service: 'mcpguard',
+      post: async (payload) => {
+        const logs = (payload as { resourceLogs: { scopeLogs: { logRecords: unknown[] }[] }[] })
+          .resourceLogs[0]?.scopeLogs[0]?.logRecords;
+        posted.push({ records: logs?.length ?? 0 });
+      },
+    });
+    sink.emit(event());
+    await flushTelemetryAtClose({
+      otlp: sink,
+      checkpoint: {
+        write: () => true,
+        // The failure arrives while settling, as a socket error does.
+        settled: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          sink.emit(event({ kind: 'audit_checkpoint', action: 'checkpoint_failed' }));
+        },
+      },
+    });
+    expect(posted).toEqual([{ records: 2 }]);
+  });
+
+  it('is not stopped by a checkpoint sink that throws, and with neither part does nothing', async () => {
+    await expect(
+      flushTelemetryAtClose({
+        checkpoint: {
+          write: () => true,
+          settled: async () => {
+            throw new Error('broken');
+          },
+        },
+      }),
+    ).resolves.toBeUndefined();
+    await expect(flushTelemetryAtClose({})).resolves.toBeUndefined();
   });
 });

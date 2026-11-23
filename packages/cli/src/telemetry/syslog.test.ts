@@ -830,3 +830,161 @@ describe('checkpointSinkFor', () => {
     expect(() => checkpointSinkFor(hand, stderr, () => {})).toThrow(/syslog\.target is not set/);
   });
 });
+
+describe('settled: when what was written has come to an outcome', () => {
+  /** A port nothing listens on. */
+  async function deadPort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return port;
+  }
+
+  it('resolves at once when nothing was written', async () => {
+    const sink = new SyslogCheckpointSink({
+      address: { transport: 'tcp', host: '127.0.0.1', port: 1 },
+      facility: 'authpriv',
+      onError: () => {},
+    });
+    const started = Date.now();
+    await sink.settled(1_000);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it.each(['tcp', 'udp'] as const)(
+    'on %s, resolves only after the failure of the last checkpoint has been reported',
+    async (transport) => {
+      const errors: Error[] = [];
+      const sink = new SyslogCheckpointSink({
+        address: { transport, host: '127.0.0.1', port: await deadPort() },
+        facility: 'authpriv',
+        onError: (error) => errors.push(error),
+      });
+      cleanups.push(() => sink.close());
+
+      sink.write(CHECKPOINT);
+      // The failure is a later tick than the write.
+      expect(errors).toHaveLength(0);
+      await sink.settled(2_000);
+
+      expect(errors.length).toBeGreaterThan(0);
+    },
+  );
+
+  it('gives up at its bound on a peer that never answers: reports the checkpoint as failed, once, and never rejects', async () => {
+    const errors: Error[] = [];
+    const sink = new SyslogCheckpointSink({
+      address: { transport: 'tcp', host: 'silent.example', port: 514 },
+      facility: 'authpriv',
+      onError: (error) => errors.push(error),
+      // A name that never resolves: the connection stays pending, as to a peer that drops packets.
+      lookup: () => {},
+    });
+    cleanups.push(() => sink.close());
+    sink.write(CHECKPOINT);
+
+    const started = Date.now();
+    await expect(sink.settled(300)).resolves.toBeUndefined();
+
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as NodeJS.ErrnoException).code).toBe('ETIMEDOUT');
+    expect(errors[0]?.message).toContain('may not have been delivered');
+    // What the abandoned socket says afterwards is not reported a second time.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(errors).toHaveLength(1);
+  });
+
+  it('reports one failure per checkpoint it has no outcome for', async () => {
+    const errors: Error[] = [];
+    const sink = new SyslogCheckpointSink({
+      address: { transport: 'tcp', host: 'silent.example', port: 514 },
+      facility: 'authpriv',
+      onError: (error) => errors.push(error),
+      lookup: () => {},
+    });
+    cleanups.push(() => sink.close());
+    sink.write(CHECKPOINT);
+    sink.write(CHECKPOINT);
+
+    await sink.settled(200);
+
+    expect(errors.map((e) => (e as NodeJS.ErrnoException).code)).toEqual([
+      'ETIMEDOUT',
+      'ETIMEDOUT',
+    ]);
+  });
+});
+
+describe('settled on a peer that is listening', () => {
+  // The wait is for an outcome, and a delivered checkpoint is one: it ends well before its
+  // bound, reports nothing, and the line is at the peer.
+  const BOUND_MS = 1_000;
+  const WELL_BELOW_MS = 500;
+
+  it('tcp: settles as soon as the line is written, with nothing reported', async () => {
+    const server = await streamListener({ port: 0 });
+    const { sink, errors } = sinkTo(`tcp://127.0.0.1:${server.port}`);
+
+    sink.write(CHECKPOINT);
+    const started = Date.now();
+    await sink.settled(BOUND_MS);
+
+    expect(Date.now() - started).toBeLessThan(WELL_BELOW_MS);
+    expect(errors).toEqual([]);
+    await until(() => server.lines.length === 1, 'the line at the peer');
+    expect(checkpointOf(server.lines[0] ?? '').event).toBe('audit_checkpoint');
+    // Nothing is reported late either.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(errors).toEqual([]);
+  });
+
+  it('unix: settles as soon as the line is written, with nothing reported', async (context) => {
+    const path = await bindableUnixPath();
+    if (path === undefined) {
+      return context.skip('this environment does not allow binding a unix socket');
+    }
+    const server = await streamListener({ path });
+    const { sink, errors } = sinkTo(`unix://${path}`);
+
+    sink.write(CHECKPOINT);
+    const started = Date.now();
+    await sink.settled(BOUND_MS);
+
+    expect(Date.now() - started).toBeLessThan(WELL_BELOW_MS);
+    expect(errors).toEqual([]);
+    await until(() => server.lines.length === 1, 'the line at the peer');
+    expect(checkpointOf(server.lines[0] ?? '').event).toBe('audit_checkpoint');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(errors).toEqual([]);
+  });
+
+  it('udp: settles after the send, a moment for an ICMP error that does not come, with nothing reported', async () => {
+    const listener = await udpListener();
+    const { sink, errors } = sinkTo(`udp://127.0.0.1:${listener.port}`);
+
+    sink.write(CHECKPOINT);
+    const started = Date.now();
+    await sink.settled(BOUND_MS);
+
+    expect(Date.now() - started).toBeLessThan(WELL_BELOW_MS);
+    expect(errors).toEqual([]);
+    expect(checkpointOf(await listener.next()).event).toBe('audit_checkpoint');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(errors).toEqual([]);
+  });
+
+  it('tcp: several checkpoints, all settled, all at the peer', async () => {
+    const server = await streamListener({ port: 0 });
+    const { sink, errors } = sinkTo(`tcp://127.0.0.1:${server.port}`);
+
+    for (let i = 0; i < 5; i++) sink.write(CHECKPOINT);
+    const started = Date.now();
+    await sink.settled(BOUND_MS);
+
+    expect(Date.now() - started).toBeLessThan(WELL_BELOW_MS);
+    expect(errors).toEqual([]);
+    await until(() => server.lines.length === 5, 'five lines at the peer');
+  });
+});

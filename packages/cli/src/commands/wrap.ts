@@ -9,7 +9,7 @@
  * proxy. Everything it writes goes to stderr; stdout belongs to the agent's
  * JSON-RPC stream.
  */
-import { compilePolicy, escapeUnsafeJson } from '@tunedness/mcpguard-core';
+import { compilePolicy, escapeUnsafeJson, type TelemetrySink } from '@tunedness/mcpguard-core';
 import { eraOf, listAllTools, type WrapHandle, wrapStdioServer } from '@tunedness/mcpguard-proxy';
 import { openAudit, reportLockTakeover, resolveAuditPath } from '../audit-writer.js';
 import { loadPolicy, resolveAgainst } from '../config.js';
@@ -24,8 +24,10 @@ import { checkServerName, reportUnmatchedServer } from '../server-name.js';
 import {
   checkpointFailureReporter,
   checkpointSinkFor,
+  flushTelemetryAtClose,
   NULL_TELEMETRY,
   OtlpTelemetrySink,
+  type Poster,
 } from '../telemetry/sink.js';
 import { ulid } from '../ulid.js';
 import { parseWrapArgs } from './wrap-args.js';
@@ -83,7 +85,7 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
   const sessionId = ulid();
   const compiled = compilePolicy(loaded.policy);
 
-  const telemetry =
+  const otlp =
     loaded.policy.telemetry.enabled && loaded.policy.telemetry.endpoint !== undefined
       ? new OtlpTelemetrySink({
           service: loaded.policy.telemetry.service_name,
@@ -96,7 +98,8 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
               `[mcpguard] ${JSON.stringify({ event: 'telemetry_error', message: error.message })}\n`,
             ),
         })
-      : NULL_TELEMETRY;
+      : undefined;
+  const telemetry: TelemetrySink = otlp ?? NULL_TELEMETRY;
   // Without `--name` the server is called "server" in the rules and the records, and two
   // unnamed wraps of different upstreams would share one log: its file name is derived from
   // the command instead (ADR-004, 2026-11-23 amendment).
@@ -305,11 +308,18 @@ export async function runWrap(context: CliContext, argv: readonly string[]): Pro
       });
     }
   } finally {
-    // The session's last records go out under a published head, then the log is free.
+    // The session's last records go out under a published head, then the log is free, then
+    // what the telemetry sink still holds is sent: a session shorter than a batch would
+    // otherwise end with its security events unsent (ADR-007), the one a failed final
+    // checkpoint raises included. Bounded, and never throws.
     try {
       audit?.finalCheckpoint();
     } finally {
-      opened?.lock.release();
+      try {
+        opened?.lock.release();
+      } finally {
+        await flushTelemetryAtClose({ checkpoint: checkpointSink, otlp });
+      }
     }
   }
 }
@@ -354,18 +364,31 @@ interface DownstreamView {
   getNegotiatedProtocolVersion(): string | undefined;
 }
 
+/**
+ * How long one post to the collector may take while the process runs. The end of a session
+ * bounds its own last flush much tighter (see `flushTelemetryAtClose`); this one only keeps a
+ * collector that never answers from holding a post, and its batch, forever.
+ */
+const POST_TIMEOUT_MS = 30_000;
+
 /** A best-effort OTLP/HTTP JSON poster. A failed post is reported, never thrown. */
-export function otlpPoster(
-  endpoint: string,
-  headers: Record<string, string>,
-): (payload: unknown) => Promise<void> {
-  return async (payload) => {
+export function otlpPoster(endpoint: string, headers: Record<string, string>): Poster {
+  return async (payload, signal) => {
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(payload),
+      signal:
+        signal === undefined
+          ? AbortSignal.timeout(POST_TIMEOUT_MS)
+          : AbortSignal.any([signal, AbortSignal.timeout(POST_TIMEOUT_MS)]),
     });
-    if (!response.ok) throw new Error(`collector responded ${response.status}`);
+    try {
+      if (!response.ok) throw new Error(`collector responded ${response.status}`);
+    } finally {
+      // The answer is not read: a collector that streams or never ends one must not hold the post.
+      await response.body?.cancel().catch(() => {});
+    }
   };
 }
 

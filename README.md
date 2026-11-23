@@ -341,6 +341,18 @@ nothing. A client that hangs up ends the session the same way. If the wrapped se
 itself dies, `wrap` exits 70. `serve` also publishes a final checkpoint when it shuts
 down. A process that wrote no record publishes none.
 
+When the checkpoints go to syslog, the final one gets up to 1 second to fail or not,
+telemetry or no telemetry: a refusal that arrives after the write is reported, and a
+checkpoint still without an outcome after that second is reported too, as a
+`checkpoint_error` (code `ETIMEDOUT`: it may not have been delivered) and a
+`security_event`, because not knowing is not delivered. A peer that answers settles at
+once (a UDP peer is given 50 ms to answer with an ICMP unreachable). With telemetry on,
+`wrap` and `serve` then send the events still waiting in the batch, the one for a failed
+final checkpoint among them, after the lock is released and whatever the exit code is.
+Both steps are bounded: 3 seconds in all, so a syslog peer or a collector that does not
+answer delays the exit by about 3 seconds and no more. A second signal does not cut it
+short.
+
 **A call that did not finish is still recorded.** When a `tools/call` ends without a
 result (the upstream failed, the connection dropped, the client cancelled, the call
 timed out, or scanning failed), the audit log gets a record with `action: error` and

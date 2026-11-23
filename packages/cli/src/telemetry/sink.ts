@@ -12,8 +12,11 @@ import type { CheckpointSink } from '../audit-writer.js';
 import { toLogRecord, toLogsPayload } from './otlp.js';
 import { parseSyslogTarget, SyslogCheckpointSink } from './syslog.js';
 
-/** How the sink reaches its collector. Injected so tests avoid the network. */
-export type Poster = (payload: unknown) => Promise<void>;
+/**
+ * How the sink reaches its collector. Injected so tests avoid the network. The signal
+ * aborts the post when the sink is being closed and has run out of patience.
+ */
+export type Poster = (payload: unknown, signal?: AbortSignal) => Promise<void>;
 
 /** How the sink is configured. */
 export interface TelemetryOptions {
@@ -30,6 +33,10 @@ export class OtlpTelemetrySink implements TelemetrySink {
   readonly #batchSize: number;
   readonly #onError: (error: Error) => void;
   #batch: Record<string, unknown>[] = [];
+  /** Posts under way, so a closing flush waits for those a full batch already started. */
+  readonly #posting = new Set<Promise<void>>();
+  /** Aborted when a closing flush runs out of time: every post under way, and any later one, gives up. */
+  readonly #giveUp = new AbortController();
 
   constructor(options: TelemetryOptions) {
     this.#service = options.service;
@@ -43,17 +50,74 @@ export class OtlpTelemetrySink implements TelemetrySink {
     if (this.#batch.length >= this.#batchSize) void this.flush();
   }
 
-  /** Sends what is buffered. Errors are reported, never thrown at the caller. */
-  async flush(): Promise<void> {
-    if (this.#batch.length === 0) return;
-    const records = this.#batch;
-    this.#batch = [];
+  /**
+   * Sends what is buffered and waits for every post under way, so a process that is
+   * ending can be sure its last events left. Errors are reported, never thrown at the caller.
+   *
+   * With `timeoutMs` the wait is bounded: when it runs out the posts still under way are
+   * aborted (and reported as failed), so a collector that never answers cannot hold the caller.
+   */
+  async flush(options: { readonly timeoutMs?: number } = {}): Promise<void> {
+    if (this.#batch.length > 0) {
+      const records = this.#batch;
+      this.#batch = [];
+      const posting = this.#send(records);
+      this.#posting.add(posting);
+      void posting.finally(() => this.#posting.delete(posting));
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (options.timeoutMs !== undefined) {
+      timer = setTimeout(() => this.#giveUp.abort(), options.timeoutMs);
+    }
     try {
-      await this.#post(toLogsPayload(records, this.#service));
+      await Promise.all([...this.#posting]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #send(records: Record<string, unknown>[]): Promise<void> {
+    try {
+      await this.#post(toLogsPayload(records, this.#service), this.#giveUp.signal);
     } catch (error) {
       this.#onError(error instanceof Error ? error : new Error(String(error)));
     }
   }
+}
+
+/** A checkpoint sink that can say when what it was handed has come to an outcome, if it can. */
+export type SettlingCheckpointSink = CheckpointSink & {
+  settled?: (timeoutMs: number) => Promise<void>;
+};
+
+/** How long the end of a session may spend getting its last telemetry out, all told. */
+const CLOSE_BUDGET_MS = 3_000;
+/** Of which, at most this long waiting for the last checkpoint to fail or not (see `settled`). */
+const SETTLE_BUDGET_MS = 1_000;
+/** What the post is left even when the checkpoint used up its share. */
+const MIN_POST_MS = 500;
+
+/**
+ * What a session does last: gets its remaining telemetry out, within a bound of its own.
+ *
+ * The final audit checkpoint may fail some ticks after it was written (a syslog peer that
+ * refuses the connection), and that failure is itself a `security_event`: so the checkpoint
+ * sink settles first, then the batch is flushed. Both waits are bounded, and nothing here
+ * throws, so a dead syslog peer or collector costs a few seconds at exit and no more. The
+ * caller has already released the audit lock; nothing here holds it.
+ */
+export async function flushTelemetryAtClose(parts: {
+  readonly checkpoint?: SettlingCheckpointSink | undefined;
+  readonly otlp?: OtlpTelemetrySink | undefined;
+}): Promise<void> {
+  const started = Date.now();
+  try {
+    await parts.checkpoint?.settled?.(SETTLE_BUDGET_MS);
+  } catch {
+    // A sink that cannot say is a sink that is waited for no longer.
+  }
+  const left = Math.max(MIN_POST_MS, CLOSE_BUDGET_MS - (Date.now() - started));
+  await parts.otlp?.flush({ timeoutMs: left });
 }
 
 /** A no-op sink, for when telemetry is off. */
@@ -74,7 +138,7 @@ export function checkpointSinkFor(
   audit: GuardPolicy['audit'],
   stderr: CheckpointSink,
   onError: (error: Error) => void,
-): CheckpointSink | undefined {
+): SettlingCheckpointSink | undefined {
   if (audit.checkpoint_to === 'stderr') return stderr;
   if (audit.checkpoint_to !== 'syslog') return undefined;
   if (audit.syslog.target === undefined) {

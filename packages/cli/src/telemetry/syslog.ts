@@ -74,6 +74,12 @@ const MAX_QUEUED_BYTES = 64 * 1_024;
 const MAX_WAITING_LINES = 16;
 /** How long a stream may take to connect before the checkpoints waiting on it are given up on. */
 const CONNECT_TIMEOUT_MS = 5_000;
+/**
+ * How long after its last datagram `settled()` keeps listening for the ICMP port-unreachable
+ * that a connected UDP socket reports as an error: it follows the send by a moment, on
+ * loopback and on a LAN, and is the only way a UDP checkpoint's failure is ever learned.
+ */
+const UDP_LINGER_MS = 50;
 /** The prefix the audit writer puts on the line it gives a sink; syslog's MSG is the JSON after it. */
 const LINE_PREFIX = '[mcpguard] ';
 
@@ -189,6 +195,12 @@ export class SyslogCheckpointSink {
   #datagram: DatagramState | undefined;
   #stream: StreamSocket | undefined;
   #closed = false;
+  /** Checkpoints handed over whose outcome (sent, or reported lost) is not known yet. */
+  #pending = 0;
+  #idleWaiters: (() => void)[] = [];
+  #sentDatagram = false;
+  /** Set when `settled` gave up on checkpoints it had no outcome for: what they report later is not reported twice. */
+  #muted = false;
 
   constructor(options: SyslogOptions) {
     this.#options = options;
@@ -215,8 +227,14 @@ export class SyslogCheckpointSink {
         hostname: this.#options.hostname ?? hostname(),
       });
       const address = this.#options.address;
-      if (address.transport === 'udp') this.#sendDatagram(address, line);
-      else this.#sendStream(address, line);
+      this.#pending += 1;
+      try {
+        if (address.transport === 'udp') this.#sendDatagram(address, line);
+        else this.#sendStream(address, line);
+      } catch (error) {
+        this.#settle();
+        throw error;
+      }
       return true;
     } catch (error) {
       this.#report(describe(`syslog ${this.#label}: checkpoint dropped`, error));
@@ -224,11 +242,76 @@ export class SyslogCheckpointSink {
     }
   }
 
+  /**
+   * Resolves once every checkpoint handed to this sink has come to an outcome, and a failure
+   * that arrives as a socket event after the write (a refused connection, an ICMP unreachable)
+   * has been reported through `onError`; or after `timeoutMs`, whichever is first. A checkpoint
+   * still without an outcome then is reported as failed (`ETIMEDOUT`) and the sink is closed:
+   * a checkpoint that is not known to have arrived is not silently assumed to have.
+   *
+   * A checkpoint's failure is learned on a later tick than `write`, so a host that is ending
+   * and wants the `security_event` that failure raises to leave with it waits here first. It
+   * never rejects, and it is bounded because a peer that drops packets keeps a connection
+   * pending for {@link CONNECT_TIMEOUT_MS}.
+   */
+  async settled(timeoutMs: number): Promise<void> {
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        if (this.#pending === 0) resolve();
+        else this.#idleWaiters.push(resolve);
+      }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    // The error events a failed socket raises come after its callbacks, and an ICMP error after
+    // the send: give them a turn before the caller reads what was reported.
+    const remaining = Math.max(0, timeoutMs - (Date.now() - started));
+    const linger =
+      this.#options.address.transport === 'udp' && this.#sentDatagram
+        ? Math.min(UDP_LINGER_MS, remaining)
+        : 0;
+    await new Promise<void>((resolve) => setTimeout(resolve, linger));
+    if (this.#pending > 0) this.#giveUp(timeoutMs);
+  }
+
+  /**
+   * The wait is over and some checkpoints still have no outcome (a peer that drops packets
+   * leaves a connection pending for far longer than a closing process can wait). Not knowing
+   * is not delivered: each is reported as failed, once, with the code `ETIMEDOUT`, and the
+   * sockets are let go, so nothing they say later is reported a second time.
+   */
+  #giveUp(timeoutMs: number): void {
+    const unknown = this.#pending;
+    this.#pending = 0;
+    this.#idleWaiters.splice(0);
+    for (let i = 0; i < unknown; i++) {
+      const error = new Error(
+        `syslog ${this.#label}: no outcome for the checkpoint ${timeoutMs}ms after the end; it may not have been delivered`,
+      );
+      (error as NodeJS.ErrnoException).code = 'ETIMEDOUT';
+      this.#report(error);
+    }
+    this.#muted = true;
+    this.close();
+  }
+
+  /** One checkpoint has come to an outcome. */
+  #settle(): void {
+    if (this.#pending > 0) this.#pending -= 1;
+    if (this.#pending > 0) return;
+    for (const resolve of this.#idleWaiters.splice(0)) resolve();
+  }
+
   /** Releases the sockets. Later writes are dropped, and reported. */
   close(): void {
     this.#closed = true;
     for (const _lost of this.#datagram?.queue.splice(0) ?? []) {
       this.#report(new Error(`syslog ${this.#label}: closed before the checkpoint was sent`));
+      this.#settle();
     }
     if (this.#datagram !== undefined) {
       this.#datagram.dead = true;
@@ -244,6 +327,7 @@ export class SyslogCheckpointSink {
   }
 
   #report(error: Error): void {
+    if (this.#muted) return;
     try {
       this.#options.onError(error);
     } catch {
@@ -258,11 +342,13 @@ export class SyslogCheckpointSink {
       // The socket failed while it was being opened (a lookup that fails at once): this
       // checkpoint was not on its queue yet, so say here that it is lost.
       this.#report(describe(`syslog ${this.#label}: checkpoint not sent`, state.failure));
+      this.#settle();
     } else if (state.ready) this.#sendNow(state, line);
     else if (state.queue.length >= MAX_WAITING_LINES) {
       this.#report(
         new Error(`syslog ${this.#label}: still connecting; checkpoint dropped (queue full)`),
       );
+      this.#settle();
     } else state.queue.push(line);
   }
 
@@ -324,6 +410,7 @@ export class SyslogCheckpointSink {
     this.#report(describe(`syslog ${this.#label}`, cause));
     for (const _lost of state.queue.splice(0)) {
       this.#report(describe(`syslog ${this.#label}: checkpoint not sent`, cause));
+      this.#settle();
     }
     try {
       state.socket.close();
@@ -333,15 +420,18 @@ export class SyslogCheckpointSink {
   }
 
   #sendNow(state: DatagramState, line: string): void {
+    this.#sentDatagram = true;
     try {
       state.socket.send(line, (error) => {
         if (error !== null) {
           this.#report(describe(`syslog ${this.#label}: checkpoint not sent`, error));
         }
+        this.#settle();
       });
     } catch (error) {
       // A send that throws is a socket that cannot be used again: report it and start over next time.
       this.#report(describe(`syslog ${this.#label}: checkpoint not sent`, error));
+      this.#settle();
       this.#failDatagram(state, error);
     }
   }
@@ -381,6 +471,7 @@ export class SyslogCheckpointSink {
       if (error !== null && error !== undefined) {
         this.#report(describe(`syslog ${this.#label}: checkpoint not delivered`, error));
       }
+      this.#settle();
     });
   }
 }

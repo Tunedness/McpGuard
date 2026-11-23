@@ -164,6 +164,11 @@ export interface HttpGatewayOptions<C> {
   readonly onError?: ((error: Error) => void) | undefined;
   /** Operational events: `session_opened`, `upstream_lost`, `request_rejected`, … */
   readonly onEvent?: ((event: string, detail: Record<string, unknown>) => void) | undefined;
+  /**
+   * How long a legacy session whose upstream died waits for the answers it still owes its
+   * client before it is closed regardless. Five seconds by default; tests shorten it.
+   */
+  readonly answerGraceMs?: number | undefined;
   /** Off by default; when set, called once per request with what the proxy added. */
   readonly onTiming?: ((timing: GatewayTiming) => void) | undefined;
 }
@@ -204,7 +209,17 @@ interface LegacySession extends PooledSession {
   readonly transport: WebStandardStreamableHTTPServerTransport;
   readonly bridge: Bridge;
   readonly clientInfo: ClientIdentity | undefined;
+  /** POST requests whose answer has not been read out yet: what an upstream that dies still owes. */
+  answering: number;
+  /** Set while the session is gone from the pool but still owes answers; runs the teardown once they are out. */
+  onQuiet: (() => void) | undefined;
 }
+
+/**
+ * The default for {@link HttpGatewayOptions.answerGraceMs}. The error that tells the client
+ * its call is over is written within moments; this only bounds a client that never reads it.
+ */
+const ANSWER_GRACE_MS = 5_000;
 
 const LEGACY_VERSIONS: readonly string[] = SUPPORTED_PROTOCOL_VERSIONS.filter(
   (version) => eraOf(version) === 'legacy',
@@ -361,9 +376,30 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
       maxConnections: options.maxUpstreamConnections,
       onDrop: (session, why) => {
         emit('session_closed', { server: serverName, why });
-        endUpstreamSession(session.bridge.client)
-          .then(() => session.bridge.close())
-          .catch(report);
+        let tornDown = false;
+        const teardown = (): void => {
+          if (tornDown) return;
+          tornDown = true;
+          endUpstreamSession(session.bridge.client)
+            .then(() => session.bridge.close())
+            .catch(report);
+        };
+        if (why !== 'closed' || session.answering === 0) {
+          teardown();
+          return;
+        }
+        // The upstream went away with calls in flight. Closing the transport now would end
+        // their streams empty, and the client would wait out its own timeout for an answer:
+        // the error that ends each call is already on its way, so teardown follows it.
+        const timer = setTimeout(() => {
+          session.onQuiet = undefined;
+          teardown();
+        }, options.answerGraceMs ?? ANSWER_GRACE_MS);
+        timer.unref();
+        session.onQuiet = () => {
+          clearTimeout(timer);
+          teardown();
+        };
       },
     });
 
@@ -533,6 +569,8 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
           clientInfo,
           lastSeenAt: clock(),
           inflight: 0,
+          answering: 0,
+          onQuiet: undefined,
           transport: new WebStandardStreamableHTTPServerTransport({
             // A gateway-minted, unguessable id: it is the exact session rung of the
             // ladder, and it is the only credential a legacy stream has. The
@@ -619,6 +657,20 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
           { server: serverName },
         );
       }
+      const session = lease.session;
+      const answers = request.method === 'POST';
+      if (answers) session.answering += 1;
+      let finished = false;
+      const done = (): void => {
+        lease.done();
+        if (!answers || finished) return;
+        finished = true;
+        session.answering -= 1;
+        if (session.answering > 0) return;
+        const quiet = session.onQuiet;
+        session.onQuiet = undefined;
+        quiet?.();
+      };
       try {
         const response = await storage.run(
           { ...facts, mcpSessionId: sessionId, clientInfo: lease.session.clientInfo },
@@ -631,9 +683,9 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
         // The call is in flight until its response has been read out, not until
         // the SDK has handed over a stream: an idle sweep must not close a session
         // in the middle of a long tool call.
-        return afterBody(response, lease.done);
+        return afterBody(response, done);
       } catch (error) {
-        lease.done();
+        done();
         throw error;
       }
     };

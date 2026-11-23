@@ -23,6 +23,7 @@ const FIXTURES = join(HERE, '..', 'testing', 'fixtures');
 const HTTP_SERVER = join(FIXTURES, 'http-server.mjs');
 const ECHO = join(FIXTURES, 'echo-server.mjs');
 const CRASH = join(FIXTURES, 'crash-server.mjs');
+const SLOW = join(FIXTURES, 'slow-server.mjs');
 const CATALOG = join(FIXTURES, 'catalog-server.mjs');
 
 const MODERN = { versionNegotiation: { mode: { pin: '2026-07-28' } } } as const;
@@ -1074,5 +1075,53 @@ describe.each([
       }
       expect(readFileSync(lockPath(), 'utf8')).toBe(before);
     });
+  },
+);
+
+describe.each([
+  ['legacy', false],
+  ['modern', true],
+] as const)(
+  'a call in flight when its stdio upstream dies, in the %s era (ADR-011)',
+  (era, modern) => {
+    let gateway: Gateway;
+
+    beforeAll(async () => {
+      gateway = await startGateway(`upstream-dies-${era}`, { command: ['node', SLOW] });
+    }, 60_000);
+
+    afterAll(async () => {
+      await gateway?.stop();
+    });
+
+    it('answers the client with an error at once, not with an empty stream it times out on', async () => {
+      const client = await connect(gateway, { modern, name: `dying-${era}` });
+      // 60 s of work, and a client patience of 15 s: only an answer from the gateway can beat it.
+      const started = Date.now();
+      const call = client.callTool(
+        { name: 'slow', arguments: { ms: 60_000 } },
+        { timeout: 15_000 },
+      );
+      const failure = call.then(
+        () => new Error('the call was answered'),
+        (error: unknown) => error as Error,
+      );
+
+      const marker = join(gateway.cwd, 'slow.started');
+      for (let waited = 0; !existsSync(marker) && waited < 10_000; waited += 50) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(existsSync(marker)).toBe(true);
+      process.kill(Number(readFileSync(marker, 'utf8')), 'SIGKILL');
+
+      const error = await failure;
+      expect(Date.now() - started).toBeLessThan(10_000);
+      // The client's own clock did not run out: the gateway told it.
+      expect(error.message).not.toMatch(/timed out/i);
+      expect(error.message).not.toBe('the call was answered');
+      // The interrupted call is on the record, whatever the client was told.
+      const record = gateway.records().find((r) => r.toolName === 'slow');
+      expect(record).toMatchObject({ action: 'error' });
+    }, 40_000);
   },
 );

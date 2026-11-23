@@ -24,6 +24,7 @@ import {
   compilePolicy,
   escapeUnsafeJson,
   type IdentityResolution,
+  type TelemetrySink,
 } from '@tunedness/mcpguard-core';
 import {
   assertRunnable,
@@ -50,6 +51,7 @@ import { checkServerName, reportUnmatchedServer } from '../server-name.js';
 import {
   checkpointFailureReporter,
   checkpointSinkFor,
+  flushTelemetryAtClose,
   NULL_TELEMETRY,
   OtlpTelemetrySink,
 } from '../telemetry/sink.js';
@@ -299,7 +301,7 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
     context.stderr.write(`[mcpguard] ${escapeUnsafeJson(JSON.stringify({ event, ...detail }))}\n`);
   };
 
-  const telemetry =
+  const otlp =
     policy.telemetry.enabled && policy.telemetry.endpoint !== undefined
       ? new OtlpTelemetrySink({
           service: policy.telemetry.service_name,
@@ -309,7 +311,8 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
           ),
           onError: (error) => out('telemetry_error', { message: error.message }),
         })
-      : NULL_TELEMETRY;
+      : undefined;
+  const telemetry: TelemetrySink = otlp ?? NULL_TELEMETRY;
   if (unmatched !== undefined) {
     reportUnmatchedServer(unmatched, out, telemetry, Date.now, ulid());
   }
@@ -318,30 +321,42 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
   // One writer per log (ADR-004): the lock comes before the chain tail is read, and the
   // tail continues the chain an earlier process left. A log held by a live process, or
   // one that cannot be continued, stops the start here, before anything is spawned or bound.
-  const opened = policy.audit.enabled
-    ? openAudit(
-        {
-          path: auditPath,
-          auditKey:
-            policy.audit.key_env !== undefined ? context.env[policy.audit.key_env] : undefined,
-          checkpointEvery: policy.audit.checkpoint_every,
-          // A checkpoint that goes missing is reported on stderr and as a security event.
-          checkpoint: checkpointSinkFor(
-            policy.audit,
-            context.stderr,
-            checkpointFailureReporter({
-              out,
-              telemetry,
-              clock: Date.now,
-              sessionId: ulid(),
-              serverName: '*',
-            }),
-          ),
-        },
-        undefined,
-        policy.audit.path === undefined ? 'serve-default' : 'policy',
-      )
-    : undefined;
+  let opened: ReturnType<typeof openAudit> | undefined;
+  let checkpointSink: ReturnType<typeof checkpointSinkFor>;
+  try {
+    // A checkpoint that goes missing is reported on stderr and as a security event.
+    checkpointSink = policy.audit.enabled
+      ? checkpointSinkFor(
+          policy.audit,
+          context.stderr,
+          checkpointFailureReporter({
+            out,
+            telemetry,
+            clock: Date.now,
+            sessionId: ulid(),
+            serverName: '*',
+          }),
+        )
+      : undefined;
+    opened = policy.audit.enabled
+      ? openAudit(
+          {
+            path: auditPath,
+            auditKey:
+              policy.audit.key_env !== undefined ? context.env[policy.audit.key_env] : undefined,
+            checkpointEvery: policy.audit.checkpoint_every,
+            checkpoint: checkpointSink,
+          },
+          undefined,
+          policy.audit.path === undefined ? 'serve-default' : 'policy',
+        )
+      : undefined;
+  } catch (error) {
+    // A start that is refused (a log held by a live writer, a chain that cannot be
+    // continued) still owes the events it already raised.
+    await flushTelemetryAtClose({ checkpoint: checkpointSink, otlp });
+    throw error;
+  }
   const audit = opened?.writer;
   try {
     if (opened?.lock.tookOverFrom !== undefined) {
@@ -512,7 +527,14 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
     try {
       audit?.finalCheckpoint();
     } finally {
-      opened?.lock.release();
+      try {
+        opened?.lock.release();
+      } finally {
+        // Then what the telemetry sink still holds is sent: a gateway that stops before a
+        // batch has filled would otherwise lose its security events (ADR-007), the one a
+        // failed final checkpoint raises included. Bounded, and never throws.
+        await flushTelemetryAtClose({ checkpoint: checkpointSink, otlp });
+      }
     }
   }
 }
