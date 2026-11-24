@@ -219,11 +219,29 @@ const LAUNCHERS = new Set([
   'ruby',
   'php',
   'java',
-  'sh',
-  'bash',
-  'env',
 ]);
+/** Run a script file or an inline command string, and then a command of its own. */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash']);
 const SCRIPT_FILE = /\.(?:[cm]?[jt]s|py|rb|php|jar|sh)$/i;
+/**
+ * Flags that take no value, so the word after one is still the launcher's own operand. Any
+ * other flag may be followed by its value (`--token abc`), which is never a name.
+ */
+const VALUELESS_FLAGS = new Set([
+  '-y',
+  '--yes',
+  '-q',
+  '--quiet',
+  '-s',
+  '--silent',
+  '--no-install',
+  '-i',
+  '--ignore-environment',
+]);
+/** A path or package spec and nothing else: no `NAME=value`, no spaces, no inline code. */
+const NAME_CANDIDATE = /^[A-Za-z0-9._@/+~-]+$/;
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const MAX_ENV_NESTING = 4;
 const HASH_HEX_CHARS = 8;
 const LONGEST_COMMAND_BASE = 32;
 
@@ -249,20 +267,58 @@ function stemOf(token: string): string {
  * server's name, in the rules and in the records, stays `server`.
  */
 export function derivedWrapAuditFileName(wrapped: WrappedCommand): string {
-  let base = stemOf(wrapped.command);
-  if (LAUNCHERS.has(base.toLowerCase())) {
-    // `node --import hook.mjs server.mjs`: a flag's value is not the script, so a file that
-    // looks like one wins over the first bare argument (`npx -y @scope/server`).
-    const bare = wrapped.args.filter((arg) => arg !== '' && !arg.startsWith('-'));
-    const script = bare.find((arg) => SCRIPT_FILE.test(arg)) ?? bare[0];
-    if (script !== undefined) base = stemOf(script);
-  }
+  const base = commandBaseName(wrapped.command, wrapped.args, 0);
   const safe = base.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, LONGEST_COMMAND_BASE);
   const hash = createHash('sha256')
     .update(JSON.stringify([wrapped.command, ...wrapped.args]))
     .digest('hex')
     .slice(0, HASH_HEX_CHARS);
   return `audit-${safe === '' ? 'server' : safe}-${hash}.jsonl`;
+}
+
+/**
+ * The name part of a default log. It ends up in a file name and in the stderr log, so only
+ * words that are certainly a program or a script can be taken from the arguments: never a
+ * `KEY=secret` assignment, a flag's value or an inline command string. Anything else falls
+ * back to the command's own name; the hash tells the upstreams apart.
+ */
+function commandBaseName(command: string, args: readonly string[], depth: number): string {
+  const own = stemOf(command);
+  const name = own.toLowerCase();
+  if (name === 'env') return envBaseName(own, args, depth);
+  if (SHELLS.has(name)) {
+    // `sh server.sh` runs a file; `sh -c 'KEY=secret server'` runs a string.
+    const first = args[0];
+    return first !== undefined && SCRIPT_FILE.test(first) && NAME_CANDIDATE.test(first)
+      ? stemOf(first)
+      : own;
+  }
+  if (!LAUNCHERS.has(name)) return own;
+  // `node --import hook.mjs server.mjs`: a flag's value is not the script, so a file that
+  // looks like one wins over the first bare argument (`npx -y @scope/server`).
+  const script = args.find((arg) => SCRIPT_FILE.test(arg) && NAME_CANDIDATE.test(arg));
+  if (script !== undefined) return stemOf(script);
+  for (const arg of args) {
+    if (arg === '') continue;
+    if (arg.startsWith('-')) {
+      if (VALUELESS_FLAGS.has(arg) || arg.includes('=')) continue;
+      break; // this flag may own the next word
+    }
+    return NAME_CANDIDATE.test(arg) ? stemOf(arg) : own;
+  }
+  return own;
+}
+
+/** `env KEY=secret server --x` is the program `server`; the assignments are skipped. */
+function envBaseName(own: string, args: readonly string[], depth: number): string {
+  if (depth >= MAX_ENV_NESTING) return own;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? '';
+    if (ENV_ASSIGNMENT.test(arg) || VALUELESS_FLAGS.has(arg)) continue;
+    if (arg === '' || arg.startsWith('-') || !NAME_CANDIDATE.test(arg)) return own;
+    return commandBaseName(arg, args.slice(i + 1), depth + 1);
+  }
+  return own;
 }
 
 /**

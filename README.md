@@ -324,14 +324,27 @@ own:
 | `serve` | `.mcpguard/audit.jsonl` |
 
 Without `--name`, `<command>` is the base name of the upstream command (or of its first
-script argument, for `node server.mjs`) and `<hash8>` is the first 8 hex characters of
-the SHA-256 of the whole argument list; the path is written to stderr at start-up. Only
+script argument, for `node server.mjs`; for `env KEY=value server`, the program after the
+assignments) and `<hash8>` is the first 8 hex characters of
+the SHA-256 of the whole argument list; the path is written to stderr at start-up. An
+argument that is not certainly a program or a script (an assignment, a flag's value, a
+`sh -c` string) is never taken as `<command>`, so a secret passed that way stays out of
+the file name and the log line; the command's own name is used instead. Only
 the file name is derived: the server is still called `server` in the rules and the
 records. The same command started twice lands on the same file, and the lock refuses the
 second. `audit verify --server <name>` does not find a derived log: give its path, or
 leave it out when it is the only log. An `audit.path` the policy sets is shared by every
 process that reads that policy, and the lock refuses all but one of them. `init` does not
 write the path; it shows the default as a comment.
+
+**Secrets and the derived name.** The hash in a derived file name covers the whole
+command line, so a weak secret passed there (`wrap -- env API_KEY=... server`) can be
+tested offline by anyone who sees the file name: hash a guess with the rest of the
+command line and compare 8 hex characters. Keep secrets out of the command line, or give
+`--name`, which does not derive the name from the command. `wrap` hands the upstream only
+a short allow-list of its own environment (on POSIX `HOME`, `LOGNAME`, `PATH`, `SHELL`,
+`TERM` and `USER`), so a secret exported before `wrap` does not reach it; let a wrapper
+script or the upstream's own configuration supply it.
 
 **Stopping `wrap`.** On the first SIGINT or SIGTERM, `wrap` finishes the answers it
 already owes the client (for at most 10 seconds), stops the wrapped server (politely

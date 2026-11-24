@@ -96,6 +96,8 @@ async function openWrap(
   cwd: string,
   name: string | undefined,
   nodeArgs: string[] = [],
+  /** Words in front of `node`, e.g. `env KEY=value`. */
+  prefix: string[] = [],
 ): Promise<Wrapped> {
   const transport = new StdioClientTransport({
     command: 'node',
@@ -104,6 +106,7 @@ async function openWrap(
       'wrap',
       ...(name === undefined ? [] : ['--name', name]),
       '--',
+      ...prefix,
       'node',
       ...nodeArgs,
       ECHO,
@@ -246,6 +249,23 @@ describe('a policy that sets no audit.path', () => {
       readFileSync(logOf(cwd, logs[0] as string), 'utf8').split('\n')[0] as string,
     );
     expect(first.serverName).toBe('server');
+  }, 60_000);
+
+  it('keeps a secret handed to the upstream through env out of the log name and the stderr', async () => {
+    const cwd = scenario('unnamed-env-secret');
+    const run = await openWrap(cwd, undefined, [], ['env', 'API_KEY=hunter2-s3cret']);
+    try {
+      expect(run.stderr()).toContain('"event":"audit_path"');
+      expect(run.stderr()).toContain('audit-echo-server-');
+      expect(run.stderr()).not.toContain('hunter2');
+      expect(run.stderr()).not.toContain('s3cret');
+    } finally {
+      await run.close();
+    }
+    const [log, ...rest] = readdirSync(join(cwd, '.mcpguard')).filter((f) => f.endsWith('.jsonl'));
+    expect(rest).toEqual([]);
+    expect(log).toMatch(/^audit-echo-server-[0-9a-f]{8}\.jsonl$/);
+    expect(readdirSync(join(cwd, '.mcpguard')).join('\n')).not.toContain('hunter2');
   }, 60_000);
 
   it('refuses a second wrap without --name and with the same command, and says to name it', async () => {

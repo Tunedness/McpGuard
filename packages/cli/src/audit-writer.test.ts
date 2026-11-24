@@ -696,6 +696,42 @@ describe('the log of a wrap without --name', () => {
     expect(file('python3', '-m')).toMatch(/^audit-python3-[0-9a-f]{8}\.jsonl$/);
   });
 
+  it('never puts a secret from the arguments into the name', () => {
+    const secret = 'hunter2-s3cret';
+    const names = [
+      file('env', `DB_PASSWORD=${secret}`, 'uvx', 'mcp-server-postgres'),
+      file('env', `KEY=${secret}`, 'npx', '-y', 'pkg'),
+      file('env', `KEY=${secret}`, 'my-mcp'),
+      file('env', '-i', `KEY=${secret}`, 'my-mcp'),
+      file('env', `KEY=${secret}`),
+      file('env', '-u', secret, 'my-mcp'),
+      file('sh', '-c', `KEY=${secret} my-mcp`),
+      file('bash', '-c', `exec my-mcp ${secret}`),
+      file('node', '--token', secret),
+      file('npx', '--api-key', secret, 'pkg'),
+      file('python3', '-c', `print("${secret}")`),
+      file('node', '-e', `x=${secret}`),
+    ];
+    for (const name of names) {
+      expect(name).not.toContain('hunter2');
+      expect(name).not.toContain('s3cret');
+      expect(name).toMatch(/^audit-[A-Za-z0-9._-]+-[0-9a-f]{8}\.jsonl$/);
+    }
+    // The hash still covers the whole argv, so the files differ.
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it('names a program run through env or a shell after the program', () => {
+    expect(file('env', 'KEY=v', 'my-mcp')).toMatch(/^audit-my-mcp-[0-9a-f]{8}\.jsonl$/);
+    expect(file('env', 'KEY=v', 'npx', '-y', '@scope/server-files')).toMatch(
+      /^audit-server-files-[0-9a-f]{8}\.jsonl$/,
+    );
+    expect(file('env', 'KEY=v', 'node', 'srv/app.mjs')).toMatch(/^audit-app-[0-9a-f]{8}\.jsonl$/);
+    expect(file('sh', 'start.sh')).toMatch(/^audit-start-[0-9a-f]{8}\.jsonl$/);
+    expect(file('sh', '-c', 'my-mcp')).toMatch(/^audit-sh-[0-9a-f]{8}\.jsonl$/);
+    expect(file('env')).toMatch(/^audit-env-[0-9a-f]{8}\.jsonl$/);
+  });
+
   it('differs for different arguments and is the same for the same command', () => {
     expect(file('node', 'a.mjs')).not.toBe(file('node', 'b.mjs'));
     expect(file('node', 'a.mjs', '--x')).not.toBe(file('node', 'a.mjs'));
