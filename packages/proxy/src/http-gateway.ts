@@ -78,9 +78,12 @@ import { type ClientIdentity, clientInfoOf, type MetaBag } from './remap.js';
 import type { SessionKeyResolution, SessionKeyResolverOptions } from './session-ladder.js';
 import { type PooledSession, SessionPool } from './session-pool.js';
 import {
+  ABANDON_WAIT_MS,
   connectUpstream,
   endUpstreamSession,
   SharedUpstream,
+  settledWithin,
+  type UpstreamChild,
   UpstreamResponseTooLarge,
   type UpstreamTarget,
 } from './upstream.js';
@@ -191,6 +194,12 @@ export interface HttpGateway {
   /** Legacy sessions open right now, in one server or in all of them. */
   sessionCount(server?: string): number;
   close(): Promise<void>;
+  /**
+   * SIGKILLs every stdio upstream child of this gateway that is running, without waiting for
+   * anything: for a stop that has run out of patience. Only the children the gateway started
+   * itself are reached; a grandchild (an upstream run through `sh -c`, `npx`) is not.
+   */
+  kill(): void;
 }
 
 /** The facts of the request being served. */
@@ -327,6 +336,32 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
       ? [...options.allowedOrigins]
       : [...localhostAllowedOrigins(), ...options.allowedOrigins];
   let closed = false;
+  /** Aborted when the gateway closes: an upstream still being opened for a session is abandoned. */
+  const shutdown = new AbortController();
+  /**
+   * The stdio upstream children, for `kill()`. A transport forgets its child's pid the moment
+   * it is closed, so the child is noted when the gateway begins to close, before anything is.
+   * One that has exited is not signalled: it is judged by the process having exited, which a
+   * wrapper that died while its own child holds the pipe has, though its transport has not
+   * closed; and one whose transport has closed is dropped altogether. Either way a pid that may
+   * by now be somebody else's is left alone.
+   */
+  interface TrackedChild {
+    readonly child: UpstreamChild;
+    noted: ReturnType<UpstreamChild['snapshot']>;
+  }
+  const children = new Set<TrackedChild>();
+  const track = (child: UpstreamChild, ended: Promise<void>): void => {
+    // One that never started (an opening abandoned, a command that would not spawn) is not
+    // heard from again: it is let go when its transport has been collected.
+    for (const known of children) if (known.child.collected) children.delete(known);
+    const tracked: TrackedChild = { child, noted: undefined };
+    children.add(tracked);
+    void ended.then(() => children.delete(tracked));
+  };
+  const noteChildren = (): void => {
+    for (const tracked of children) tracked.noted ??= tracked.child.snapshot();
+  };
 
   const connectionIds = new WeakMap<object, string>();
   let connectionCount = 0;
@@ -360,30 +395,54 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
     const serverName = server.name;
     const shared = new SharedUpstream({
       clock,
-      connect: () =>
+      connect: (signal) =>
         connectUpstream({
           target: server.target,
           era: 'modern',
           clientName: options.clientName,
           maxResponseBytes: options.maxUpstreamResponseBytes,
+          signal,
+          track,
         }),
       onError: report,
       onConnected: () => emit('upstream_connected', { server: serverName, era: 'modern' }),
       onLost: () => emit('upstream_lost', { server: serverName, era: 'modern' }),
     });
 
+    /** The legacy upstream connections still being opened, so a close can wait for them to end. */
+    const opening = new Set<Promise<unknown>>();
+    /**
+     * Sessions that have left the pool and whose upstream is still being closed (the SDK stops
+     * a stdio child in steps that take seconds), each with the way to start that closing now,
+     * for one that is waiting for its answers to go out. A close of the gateway waits for them:
+     * a session that is leaving is not one that is gone.
+     */
+    const leaving = new Map<Promise<void>, () => void>();
+
     const sessions = pool.connections<LegacySession>({
       maxConnections: options.maxUpstreamConnections,
       onDrop: (session, why) => {
         emit('session_closed', { server: serverName, why });
+        // Its child is noted before anything closes the transport, which forgets it: a stop
+        // that has run out of patience must still be able to reach it.
+        noteChildren();
+        let timer: ReturnType<typeof setTimeout> | undefined;
         let tornDown = false;
+        let finished: () => void = () => {};
+        const done = new Promise<void>((resolve) => {
+          finished = resolve;
+        });
         const teardown = (): void => {
           if (tornDown) return;
           tornDown = true;
+          clearTimeout(timer);
           endUpstreamSession(session.bridge.client)
             .then(() => session.bridge.close())
-            .catch(report);
+            .catch(report)
+            .finally(finished);
         };
+        leaving.set(done, teardown);
+        void done.then(() => leaving.delete(done));
         if (why !== 'closed' || session.answering === 0) {
           teardown();
           return;
@@ -391,15 +450,12 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
         // The upstream went away with calls in flight. Closing the transport now would end
         // their streams empty, and the client would wait out its own timeout for an answer:
         // the error that ends each call is already on its way, so teardown follows it.
-        const timer = setTimeout(() => {
+        timer = setTimeout(() => {
           session.onQuiet = undefined;
           teardown();
         }, options.answerGraceMs ?? ANSWER_GRACE_MS);
         timer.unref();
-        session.onQuiet = () => {
-          clearTimeout(timer);
-          teardown();
-        };
+        session.onQuiet = teardown;
       },
     });
 
@@ -541,24 +597,45 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
         const params = asBag(body.params);
         const capabilities = asBag(params?.capabilities);
         const clientInfo = clientInfoOf({ [CLIENT_INFO_META_KEY]: params?.clientInfo });
+        const shuttingDown = (): Response =>
+          jsonRpcError(
+            503,
+            GATEWAY_ERROR.refused,
+            'Service shutting down',
+            { reason: 'shutting_down', server: serverName },
+            { 'retry-after': '5' },
+            idOf(body),
+          );
         let client: Bridge['client'];
+        const attempt = connectUpstream({
+          target: server.target,
+          era: 'legacy',
+          clientName: options.clientName,
+          maxResponseBytes: options.maxUpstreamResponseBytes,
+          signal: shutdown.signal,
+          track,
+          // What the downstream declared is what the upstream is told.
+          ...(capabilities !== undefined
+            ? {
+                capabilities: capabilities as Parameters<typeof connectUpstream>[0]['capabilities'],
+              }
+            : {}),
+        });
+        opening.add(attempt);
         try {
-          client = await connectUpstream({
-            target: server.target,
-            era: 'legacy',
-            clientName: options.clientName,
-            maxResponseBytes: options.maxUpstreamResponseBytes,
-            // What the downstream declared is what the upstream is told.
-            ...(capabilities !== undefined
-              ? {
-                  capabilities: capabilities as Parameters<
-                    typeof connectUpstream
-                  >[0]['capabilities'],
-                }
-              : {}),
-          });
+          client = await attempt;
         } catch (error) {
+          // An opening abandoned because the gateway is closing is not an upstream failure.
+          if (shutdown.signal.aborted) return shuttingDown();
           return upstreamFailure(error, idOf(body), 'legacy');
+        } finally {
+          opening.delete(attempt);
+        }
+        // Connected after the gateway began to close: nobody would close this session, so
+        // it is never added to the pool.
+        if (shutdown.signal.aborted) {
+          await client.close().catch(report);
+          return shuttingDown();
         }
 
         const bridge = bridgeFor('legacy', client, false);
@@ -712,6 +789,13 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
         await Promise.allSettled([
           modern.close(),
           shared.close(),
+          settledWithin([...opening], ABANDON_WAIT_MS),
+          // The answers a leaving session was waiting for will not be read now: its closing
+          // starts at once, and the wait is for it.
+          (async () => {
+            for (const startClosing of [...leaving.values()]) startClosing();
+            await settledWithin([...leaving.keys()], ABANDON_WAIT_MS);
+          })(),
           ...sessions.drain().map(async (session) => {
             await endUpstreamSession(session.bridge.client);
             await session.bridge.close();
@@ -864,8 +948,21 @@ export function createHttpGateway<C>(options: HttpGatewayOptions<C>): HttpGatewa
       for (const leg of legs.values()) total += leg.sessionCount();
       return total;
     },
+    kill() {
+      noteChildren();
+      for (const { noted } of children) {
+        if (noted === undefined || noted.exited()) continue;
+        try {
+          process.kill(noted.pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+    },
     async close() {
+      noteChildren();
       closed = true;
+      shutdown.abort();
       pool.close();
       await Promise.allSettled([...legs.values()].map((leg) => leg.close()));
     },

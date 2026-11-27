@@ -24,4 +24,9 @@ process.exitCode = await run({
     process.once('SIGINT', listener);
     process.once('SIGTERM', listener);
   },
+  // A short grace lets the process leave on its own (and its output drain) first; the timer
+  // does not keep it alive, so it only ever fires when something else does.
+  exitSoon: () => {
+    setTimeout(() => process.exit(), 1_000).unref();
+  },
 });

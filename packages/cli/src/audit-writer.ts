@@ -192,13 +192,18 @@ const LONGEST_SERVER_NAME_IN_FILE = 64;
  * The file name `wrap` gives the server `name` when the policy sets no `audit.path`.
  *
  * The name is the operator's and may hold anything, a path separator included, so
- * every character outside a plain file-name set becomes `_`. Two names that differ
- * only in such characters then share a file, and the lock makes the second one say
- * so rather than fork the chain.
+ * every character outside a plain file-name set becomes `_`, and a name past 64
+ * characters is cut. A name that comes out different from what was typed ends with the
+ * first 8 hex characters of its SHA-256, so `a/b`, `a b` and `a_b` are three logs and not
+ * one (ADR-004, 2026-11-24 amendment); a name that needed no change keeps its plain file
+ * name, which is the one earlier versions wrote. `audit verify --server` uses this too.
  */
 export function wrapAuditFileName(serverName: string): string {
   const safe = serverName.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, LONGEST_SERVER_NAME_IN_FILE);
-  return `audit-${safe === '' ? 'server' : safe}.jsonl`;
+  const base = safe === '' ? 'server' : safe;
+  if (base === serverName) return `audit-${base}.jsonl`;
+  const hash = createHash('sha256').update(serverName).digest('hex').slice(0, HASH_HEX_CHARS);
+  return `audit-${base}-${hash}.jsonl`;
 }
 
 /** Launchers whose own name says nothing about the server: the script they run does. */

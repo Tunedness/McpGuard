@@ -1,8 +1,9 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { verifyChain } from '@tunedness/mcpguard-core';
 import { hashToken } from '@tunedness/mcpguard-proxy';
@@ -25,6 +26,7 @@ const ECHO = join(FIXTURES, 'echo-server.mjs');
 const CRASH = join(FIXTURES, 'crash-server.mjs');
 const SLOW = join(FIXTURES, 'slow-server.mjs');
 const CATALOG = join(FIXTURES, 'catalog-server.mjs');
+const LEGACY_ONLY = join(FIXTURES, 'legacy-only-server.mjs');
 
 const MODERN = { versionNegotiation: { mode: { pin: '2026-07-28' } } } as const;
 // Two families of injection, which is what a `block` needs: one family alone can
@@ -110,6 +112,10 @@ interface Gateway {
   stderr(): string;
   records(): Record<string, unknown>[];
   stop(): Promise<number | null>;
+  /** Sends `signal` to the gateway process; `stop()` is the one that waits for its exit. */
+  signal(signal: NodeJS.Signals): void;
+  /** Resolves with the exit code when the process ends. */
+  exited: Promise<number | null>;
 }
 
 /** Starts `mcpguard serve` in a fresh directory with an optional policy. */
@@ -170,6 +176,10 @@ async function startGateway(
       child.kill('SIGTERM');
       return exited;
     },
+    signal: (signal) => {
+      child.kill(signal);
+    },
+    exited,
   };
 }
 
@@ -1125,3 +1135,506 @@ describe.each([
     }, 40_000);
   },
 );
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Only "no such process" is gone: EPERM means it exists and is not ours to signal.
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+};
+
+describe('a stop request while the gateway is still finding out which era its upstream speaks', () => {
+  const LEAVE_WITHIN_MS = 20_000;
+
+  /** An upstream that is started and never answers anything, and ignores the end of its stdin. */
+  const silentUpstream = (cwd: string, ignoreTerm = false) => {
+    const pidFile = join(cwd, 'upstream.pids');
+    const script = join(cwd, 'silent-server.mjs');
+    writeFileSync(
+      script,
+      [
+        `import { appendFileSync } from 'node:fs';`,
+        `appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');`,
+        ignoreTerm ? `process.on('SIGTERM', () => {});` : '',
+        'process.stdin.resume();',
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    return { command: ['node', script], pidFile };
+  };
+
+  /**
+   * A legacy-only upstream that answers `server/discover` with "method not found" and then
+   * never answers `initialize`: the era is found out, and the opening of the legacy connection,
+   * the probe's own and every session's, hangs on a started child.
+   */
+  const stallingUpstream = (cwd: string, ignoreTerm = false) => {
+    const pidFile = join(cwd, 'upstream.pids');
+    const script = join(cwd, 'stalling-server.mjs');
+    writeFileSync(
+      script,
+      [
+        `import { appendFileSync } from 'node:fs';`,
+        `appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');`,
+        ignoreTerm ? `process.on('SIGTERM', () => {});` : '',
+        `let buffer = '';`,
+        `process.stdin.on('data', (chunk) => {`,
+        `  buffer += chunk;`,
+        `  for (let end = buffer.indexOf('\\n'); end >= 0; end = buffer.indexOf('\\n')) {`,
+        `    const line = buffer.slice(0, end);`,
+        `    buffer = buffer.slice(end + 1);`,
+        `    try {`,
+        `      const message = JSON.parse(line);`,
+        `      if (message.method === 'server/discover') {`,
+        `        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');`,
+        `      }`,
+        `    } catch {}`,
+        `  }`,
+        `});`,
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    return { command: ['node', script], pidFile };
+  };
+
+  /** The echo server, kept alive after the end of its stdin as a server that ignores it is. */
+  const stubbornEcho = (cwd: string) => {
+    const pidFile = join(cwd, 'upstream.pids');
+    const preload = join(cwd, 'preload.mjs');
+    writeFileSync(
+      preload,
+      [
+        `import { appendFileSync } from 'node:fs';`,
+        `appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');`,
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    return {
+      command: ['node', '--import', pathToFileURL(preload).href, ECHO],
+      pidFile,
+    };
+  };
+
+  const pidsOf = (file: string): number[] =>
+    existsSync(file)
+      ? readFileSync(file, 'utf8')
+          .split('\n')
+          .filter((line) => line !== '')
+          .map(Number)
+      : [];
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** The pids among `pids` still running after a short wait: a killed process is reaped by its new parent a moment later. */
+  async function stillRunning(pids: number[]): Promise<number[]> {
+    for (let waited = 0; waited < 2_000; waited += 50) {
+      if (!pids.some(isAlive)) return [];
+      await sleep(50);
+    }
+    return pids.filter(isAlive);
+  }
+
+  async function freePort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return port;
+  }
+
+  async function signalDuringStart(
+    name: string,
+    signals: NodeJS.Signals[],
+    command: (cwd: string) => { command: string[]; pidFile: string },
+    options: {
+      /**
+       * The pids that must be gone when the gateway says it has stopped, and when it exits:
+       * the processes it started itself. Default: all that the upstream recorded (a wrapper's
+       * grandchild is not among the ones a gateway can be held to).
+       */
+      directPidFile?: string;
+      /** Upstream processes to wait for before the first signal. */
+      upstreams?: number;
+      /** A legacy client's `initialize` is in flight when the first signal arrives. */
+      legacyClient?: boolean;
+      /** How long the gateway may take to leave, from the first signal. */
+      leaveWithinMs?: number;
+    } = {},
+  ): Promise<{ elapsedMs: number; stderr: string }> {
+    const cwd = join(root, name);
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(cwd, 'guardpolicy.yaml'), 'version: 1\n');
+    const upstream = command(cwd);
+    const port = options.legacyClient === true ? await freePort() : 0;
+    const child = spawn(
+      'node',
+      [MAIN, 'serve', '--name', 'fx', '--port', String(port), '--', ...upstream.command],
+      { cwd, stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    children.push(child);
+    let stderr = '';
+    let aliveAtStopped: number[] | undefined;
+    const direct = (): number[] => pidsOf(options.directPidFile ?? upstream.pidFile);
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+      // The moment the gateway says it has stopped, the processes it started must be gone.
+      if (aliveAtStopped === undefined && stderr.includes('"serve_stopped"')) {
+        aliveAtStopped = direct().filter(isAlive);
+      }
+    });
+    const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+    // Whatever the outcome, no upstream of this scenario outlives it, a grandchild included.
+    const killUpstreams = (): void => {
+      child.kill('SIGKILL');
+      for (const pid of [...pidsOf(upstream.pidFile), ...direct()]) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {}
+      }
+    };
+    try {
+      const wanted = options.upstreams ?? 1;
+      if (options.legacyClient === true) {
+        // The listener is up while the probe still runs: a legacy client can connect now.
+        for (let waited = 0; waited < 10_000; waited += 25) {
+          if (
+            await fetch(`http://127.0.0.1:${port}/healthz`).then(
+              (r) => r.ok,
+              () => false,
+            )
+          )
+            break;
+          await sleep(25);
+        }
+        void fetch(`http://127.0.0.1:${port}/mcp/fx`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2025-06-18',
+              capabilities: {},
+              clientInfo: { name: 'early-client', version: '1.0.0' },
+            },
+          }),
+        }).then(
+          (response) => response.text().catch(() => ''),
+          () => '',
+        );
+      }
+      // The upstream is up, and the gateway has not said it is serving: the probe is running.
+      for (
+        let waited = 0;
+        pidsOf(upstream.pidFile).length < wanted && waited < 10_000;
+        waited += 25
+      ) {
+        await sleep(25);
+      }
+      expect(pidsOf(upstream.pidFile).length).toBeGreaterThanOrEqual(wanted);
+      expect(stderr).not.toContain('"serve_started"');
+
+      const startedAt = Date.now();
+      child.kill(signals[0]);
+      for (const next of signals.slice(1)) {
+        await sleep(100);
+        child.kill(next);
+      }
+      const leaveWithinMs = options.leaveWithinMs ?? LEAVE_WITHIN_MS;
+      const outcome = await Promise.race([
+        exited,
+        sleep(leaveWithinMs).then(() => 'timeout' as const),
+      ]);
+      const elapsedMs = Date.now() - startedAt;
+      expect(outcome, `serve did not leave within ${leaveWithinMs} ms\n${stderr}`).toBe(0);
+      expect(stderr).toContain('"shutdown_requested"');
+      expect(stderr).toContain('"serve_stopped"');
+      // The upstreams are gone, ignoring the end of their stdin or not, and so is the lock.
+      expect(await stillRunning(direct()), 'processes alive after serve left').toEqual([]);
+      // After a second signal the stop is hurried: the children are killed and the gateway does
+      // not wait to see them reaped, so only a stop that was waited for is held to this.
+      if (signals.length === 1) {
+        expect(aliveAtStopped, 'processes alive when serve_stopped was written').toEqual([]);
+      }
+      expect(existsSync(join(cwd, '.mcpguard', 'audit.jsonl.lock'))).toBe(false);
+      return { elapsedMs, stderr };
+    } finally {
+      killUpstreams();
+    }
+  }
+
+  it.each(['SIGTERM', 'SIGINT'] as const)(
+    '%s while an upstream that ignores EOF has not answered: exit 0, the upstream is stopped, no lock is left',
+    async (signal) => {
+      await signalDuringStart(`start-signal-silent-${signal}`, [signal], (cwd) =>
+        silentUpstream(cwd),
+      );
+    },
+    60_000,
+  );
+
+  it('SIGTERM while the gateway probes a real server that ignores the end of its stdin', async () => {
+    await signalDuringStart('start-signal-echo', ['SIGTERM'], stubbornEcho);
+  }, 60_000);
+
+  it('SIGTERM while the legacy opening of the probe hangs on an upstream that never answers initialize', async () => {
+    // The probe sibling, then the child that tries the legacy opening.
+    await signalDuringStart('start-signal-stalled', ['SIGTERM'], (cwd) => stallingUpstream(cwd), {
+      upstreams: 2,
+    });
+  }, 60_000);
+
+  it('SIGTERM while a legacy client is opening a session: the opening is abandoned and the gateway leaves', async () => {
+    // Before the fix the gateway kept the process alive until the client's connect timed out
+    // (60 s), or for good, with the upstream running and the lock already gone.
+    const { elapsedMs } = await signalDuringStart(
+      'start-signal-legacy-client',
+      ['SIGTERM'],
+      (cwd) => stallingUpstream(cwd),
+      { upstreams: 3, legacyClient: true, leaveWithinMs: 15_000 },
+    );
+    expect(elapsedMs).toBeLessThan(15_000);
+  }, 60_000);
+
+  it.each([
+    ['SIGTERM', 'SIGTERM'],
+    ['SIGINT', 'SIGINT'],
+    ['SIGTERM', 'SIGINT'],
+  ] as const)(
+    '%s and then %s while the stop is under way: the stop goes on, and no upstream is left behind',
+    async (first, second) => {
+      await signalDuringStart(`start-signal-twice-${first}-${second}`, [first, second], (cwd) =>
+        silentUpstream(cwd, true),
+      );
+    },
+    60_000,
+  );
+
+  it('does not report the stop before the upstream is gone, for one that also ignores SIGTERM', async () => {
+    // The ladder of the SDK takes seconds for it; serve_stopped and the lock come after it.
+    // signalDuringStart checks that nothing it started is alive when serve_stopped is written.
+    const { elapsedMs } = await signalDuringStart(
+      'start-signal-wait',
+      ['SIGTERM'],
+      (cwd) => stallingUpstream(cwd, true),
+      { upstreams: 2 },
+    );
+    expect(elapsedMs).toBeGreaterThan(500);
+  }, 60_000);
+
+  /**
+   * An upstream run through a wrapper, as `sh -c` and `npx` do: the gateway's child is the
+   * shell, and the server is the shell's child, which holds the pipes and ignores the end of
+   * its stdin. A stop reaches the shell only.
+   */
+  const wrappedUpstream = (
+    cwd: string,
+    options: { ignoreTerm: boolean; server: 'silent' | 'echo' },
+  ) => {
+    const pidFile = join(cwd, 'upstream.pids');
+    const shellPids = join(cwd, 'shell.pids');
+    const target =
+      options.server === 'echo' ? stubbornEcho(cwd).command : silentUpstream(cwd).command;
+    const script = [
+      options.ignoreTerm ? `trap '' TERM;` : '',
+      `echo $$ >> ${shellPids};`,
+      `${target.join(' ')};`,
+      'true',
+    ].join(' ');
+    return { command: ['sh', '-c', script], pidFile, directPidFile: shellPids };
+  };
+
+  const wrapped = (options: { ignoreTerm: boolean; server: 'silent' | 'echo' }) => (cwd: string) =>
+    wrappedUpstream(cwd, options);
+
+  it('SIGTERM while the probe waits on an upstream that is the grandchild of a wrapper: exit 0 within the limit, the lock released', async () => {
+    // The grandchild holds the pipe and outlives the shell: before the stop ended the process
+    // itself, serve was left running for as long as the grandchild was.
+    const { elapsedMs } = await signalDuringStart(
+      'start-signal-wrapped',
+      ['SIGTERM'],
+      wrapped({ ignoreTerm: false, server: 'silent' }),
+      { directPidFile: join(root, 'start-signal-wrapped', 'shell.pids') },
+    );
+    expect(elapsedMs).toBeLessThan(14_000);
+  }, 60_000);
+
+  it('SIGTERM and a second one while the probe waits on a wrapper that ignores SIGTERM: serve leaves at once', async () => {
+    const { elapsedMs } = await signalDuringStart(
+      'start-signal-wrapped-twice',
+      ['SIGTERM', 'SIGTERM'],
+      wrapped({ ignoreTerm: true, server: 'silent' }),
+      {
+        directPidFile: join(root, 'start-signal-wrapped-twice', 'shell.pids'),
+        leaveWithinMs: 5_000,
+      },
+    );
+    expect(elapsedMs).toBeLessThan(5_000);
+  }, 60_000);
+
+  /** A gateway that is serving in front of the wrapped echo server, and the way to clean up after it. */
+  async function servingWrapped(name: string, ignoreTerm: boolean) {
+    const cwd = join(root, name);
+    mkdirSync(cwd, { recursive: true });
+    const upstream = wrappedUpstream(cwd, { ignoreTerm, server: 'echo' });
+    const gateway = await startGateway(name, { command: upstream.command });
+    const everyone = (): number[] => [
+      ...pidsOf(upstream.pidFile),
+      ...pidsOf(upstream.directPidFile),
+    ];
+    return {
+      gateway,
+      shells: () => pidsOf(upstream.directPidFile),
+      cleanup: () => {
+        for (const pid of everyone()) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {}
+        }
+      },
+    };
+  }
+
+  it('one SIGTERM to a serving gateway whose upstream is a wrapper that ignores SIGTERM: serve leaves within the limit, the lock is gone', async () => {
+    const { gateway, shells, cleanup } = await servingWrapped('serving-wrapped-once', true);
+    try {
+      const startedAt = Date.now();
+      gateway.signal('SIGTERM');
+      const outcome = await Promise.race([gateway.exited, sleep(14_000).then(() => 'timeout')]);
+      expect(outcome, gateway.stderr()).toBe(0);
+      expect(Date.now() - startedAt).toBeLessThan(14_000);
+      expect(await stillRunning(shells()), 'shells alive after serve left').toEqual([]);
+      expect(existsSync(join(gateway.cwd, '.mcpguard', 'audit.jsonl.lock'))).toBe(false);
+    } finally {
+      cleanup();
+      gateway.signal('SIGKILL');
+    }
+  }, 60_000);
+
+  it('a second SIGTERM to a serving gateway whose upstream is such a wrapper: serve leaves at once, the shell is killed', async () => {
+    const { gateway, shells, cleanup } = await servingWrapped('serving-wrapped-twice', true);
+    try {
+      const startedAt = Date.now();
+      gateway.signal('SIGTERM');
+      await sleep(100);
+      gateway.signal('SIGTERM');
+      const outcome = await Promise.race([gateway.exited, sleep(14_000).then(() => 'timeout')]);
+      const elapsed = Date.now() - startedAt;
+      expect(outcome, gateway.stderr()).toBe(0);
+      // The ladder of the SDK takes 4 seconds for a shell that ignores SIGTERM; the second signal
+      // does not wait for it.
+      expect(elapsed).toBeLessThan(3_500);
+      expect(gateway.stderr()).toContain('"shutdown_forced"');
+      expect(await stillRunning(shells()), 'shells alive after serve left').toEqual([]);
+      expect(existsSync(join(gateway.cwd, '.mcpguard', 'audit.jsonl.lock'))).toBe(false);
+    } finally {
+      cleanup();
+      gateway.signal('SIGKILL');
+    }
+  }, 60_000);
+
+  /**
+   * A legacy-only upstream that ignores the end of its stdin (and SIGTERM, when asked): a
+   * session of it is a child of its own, which the gateway closes in steps that take seconds.
+   */
+  const stubbornLegacy = (cwd: string, ignoreTerm: boolean) => {
+    const pidFile = join(cwd, 'upstream.pids');
+    const preload = join(cwd, 'preload.mjs');
+    writeFileSync(
+      preload,
+      [
+        `import { appendFileSync } from 'node:fs';`,
+        `appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');`,
+        ignoreTerm ? `process.on('SIGTERM', () => {});` : '',
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    return {
+      command: ['node', '--import', pathToFileURL(preload).href, LEGACY_ONLY],
+      pidFile,
+    };
+  };
+
+  /**
+   * A legacy session is deleted by its client, and the gateway is told to stop 200 ms later,
+   * while the session's child is still being stopped. The process must not leave before that
+   * child is gone, or must kill it when it is hurried: before the closing session was waited
+   * for, `exitSoon` ended the process in the middle of the SDK's steps and the child lived on.
+   */
+  async function stopWhileSessionLeaves(
+    name: string,
+    signals: NodeJS.Signals[],
+    options: { ignoreTerm: boolean; leaveWithinMs: number },
+  ): Promise<number> {
+    const cwd = join(root, name);
+    mkdirSync(cwd, { recursive: true });
+    const upstream = stubbornLegacy(cwd, options.ignoreTerm);
+    const gateway = await startGateway(name, { command: upstream.command });
+    try {
+      const client = await connect(gateway);
+      await client.callTool({ name: 'echo', arguments: { text: 'hello' } });
+      await (client.transport as StreamableHTTPClientTransport).terminateSession();
+      expect(gateway.stderr()).toContain('"session_closed"');
+      await sleep(200);
+      expect(pidsOf(upstream.pidFile).length).toBeGreaterThan(0);
+
+      const startedAt = Date.now();
+      gateway.signal(signals[0] as NodeJS.Signals);
+      for (const next of signals.slice(1)) {
+        await sleep(100);
+        gateway.signal(next);
+      }
+      const outcome = await Promise.race([
+        gateway.exited,
+        sleep(options.leaveWithinMs).then(() => 'timeout' as const),
+      ]);
+      const elapsed = Date.now() - startedAt;
+      expect(outcome, gateway.stderr()).toBe(0);
+      expect(await stillRunning(pidsOf(upstream.pidFile)), 'upstream processes alive').toEqual([]);
+      expect(existsSync(join(cwd, '.mcpguard', 'audit.jsonl.lock'))).toBe(false);
+      return elapsed;
+    } finally {
+      for (const pid of pidsOf(upstream.pidFile)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {}
+      }
+      gateway.signal('SIGKILL');
+    }
+  }
+
+  it('one SIGTERM while a deleted session is still being closed: the child is gone when serve leaves', async () => {
+    await stopWhileSessionLeaves('leaving-once', ['SIGTERM'], {
+      ignoreTerm: false,
+      leaveWithinMs: 14_000,
+    });
+  }, 60_000);
+
+  it('one SIGTERM while a deleted session is being closed, for a child that also ignores SIGTERM', async () => {
+    await stopWhileSessionLeaves('leaving-once-stubborn', ['SIGTERM'], {
+      ignoreTerm: true,
+      leaveWithinMs: 14_000,
+    });
+  }, 60_000);
+
+  it('a second SIGTERM kills the child of the session that is being closed', async () => {
+    const elapsed = await stopWhileSessionLeaves('leaving-twice', ['SIGTERM', 'SIGTERM'], {
+      ignoreTerm: true,
+      leaveWithinMs: 14_000,
+    });
+    // The steps of the SDK take 4 seconds for a child that ignores SIGTERM; the second signal
+    // does not wait for them.
+    expect(elapsed).toBeLessThan(3_500);
+  }, 60_000);
+});

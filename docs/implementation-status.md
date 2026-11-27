@@ -1836,7 +1836,7 @@ packages/cli/src/commands/audit.ts    `audit verify|show` --server <ad> ya da te
 - **Başka hostname:** canlılık bilinemez; açılış 70 ile durur ve kilidin elle silinmesini söyler, kendiliğinden devralmaz.
 - Kilit normal kapanışta silinir; `audit.enabled: false` iken kilit yoktur.
 - **Varsayılan yol süreç başınadır** (`audit.path` verilmemişse; şemada varsayılansız): `wrap --name <ad>` →
-  `.mcpguard/audit-<ad>.jsonl` (ad `[^A-Za-z0-9._-]` → `_`, 64 karakter), adsız `wrap` →
+  `.mcpguard/audit-<ad>.jsonl` (ad `[^A-Za-z0-9._-]` → `_`, 64 karakter; ad değişirse sonuna `-<hash8>`, bkz. Faz 08), adsız `wrap` →
   `.mcpguard/audit-<taban>-<hash8>.jsonl` (taban: komutun ya da başlatıcıysa ilk betik argümanının taban adı; `hash8`: tam
   argv'nin sha256'sının ilk 8 hex karakteri; yol açılışta stderr'e yazılır), `serve` → `.mcpguard/audit.jsonl`.
   Türetme yalnız dosya adını etkiler; sunucu adı kural ve kayıtlarda `server` kalır. Açıkça verilmiş ortak yolda kilit sert reddeder.
@@ -1858,7 +1858,7 @@ beklemesini de bitirir; sonraki sinyaller no-op (dinleyiciler her istekte yenide
   kapanış kilidi bırakır; sonraki açılış ölü pid'i devralır.
 - Üçüncü ve sonraki sinyaller hiçbir şey değiştirmez; süreç Node varsayılanıyla ölüp çocuğu sahipsiz bırakmaz.
 - `kill()` yalnız doğrudan child'a sinyal gönderir; `npx` gibi sarmalayıcıların torunları bu yoldan durmaz (öncesinde de böyleydi).
-- Changeset yok: v0.2.x sürümünden önce bir `patch` notu eklenmeli.
+- Changeset: Faz 08'de eklendi (`.changeset/wrap-signals.md`, `patch`).
 
 ### Faz 04 — Yarıda kesilen `tools/call` audit'e yazılır
 
@@ -1911,3 +1911,72 @@ makinede yeniden üretilemedi (2,1 sn); düşüş daha yüklü ortamda görülü
 - `audit verify --server` türetilmiş (adsız) log'u bulmaz; birden çok log varsa yol verilir (hata mesajı listeler).
 - Kilit devralma için ayrı bir `SecurityEventKind` yok; istenirse core `events.ts` ve OTLP eşlemesiyle ayrı iş.
 - Paralel koşan fazlarda vitest coverage dizini çakışır; kapıyı eşzamanlı koşarken `--coverage.reportsDirectory` ayrı verilmeli.
+
+---
+
+## Kapanış planı — Faz 08: QA spec boşlukları (bitti)
+
+Plan sonu QA'nın bulduğu dört spec boşluğu, kullanıcı kararlarıyla (2026-11-24) kapatıldı. Karar: ADR-004 ve ADR-011'in
+2026-11-24 ekleri.
+
+```
+packages/cli/src/commands/serve.ts      sinyal açılışın başında bağlanır; yoklama sinyalle yarıştırılır; spawn hatası 70
+packages/proxy/src/upstream.ts          connectUpstream `signal`; SharedUpstream.close() açılmakta olan bağlantıyı bırakır
+packages/proxy/src/http-gateway-kill.test.ts, testing/lifecycle-upstream.mjs   kill(): yalnız canlı child'a SIGKILL
+packages/proxy/src/http-gateway.ts      kapanış sinyali SharedUpstream'e ve her openLegacy bağlantısına geçer; kapanış açılmakta olanları bekler; `kill()`
+packages/cli/src/main.ts, io.ts        `CliContext.exitSoon`: komut istenen kapanışı bitirince süreci 1 sn sonra bitirir
+packages/cli/src/audit-writer.ts        wrapAuditFileName: ad değişirse sonuna sha256'sının ilk 8 hex'i
+packages/cli/src/commands/audit.ts      yalnız yardım metni ve ipucu (çözüm resolveAuditPath'ten, kural aynı)
+```
+
+- **Açılış sinyali.** `serve` SIGINT/SIGTERM'i `onShutdown` ile argüman doğrulamasından hemen sonra, kilit alınmadan ve
+  upstream başlatılmadan önce bağlar. Era yoklaması (`gateway.probe()`) sinyalle yarıştırılır: sinyal gelirse
+  `shutdown_requested` yazılır, listener ve gateway kapatılır, `finally` zinciri son checkpoint'i yayınlar ve kilidi
+  bırakır, çıkış 0. Sinyal yoklamadan önce gelmişse yoklama hiç başlatılmaz.
+  Kök neden: stdio upstream'in era yoklaması SDK'da `server/discover` için *kardeş bir süreçte* yapılır ve Client henüz
+  transport'a sahip değildir; `client.close()` o sırada hiçbir şeye ulaşmaz. Yoklamayı durduran şey transport'un kendi
+  `close()`'udur (SDK bunu "çağıran kapattı" diye yorumlayıp kardeşi SIGTERM → SIGKILL ile toplar). `connectUpstream` bu
+  yüzden `signal` alır ve abort'ta hem transport'u hem client'ı kapatır; `SharedUpstream.close()` açılmakta olan bağlantı
+  için sinyali tetikler. Bağlantı sinyalden önce açılmışsa eski yol (kapat) geçerlidir.
+- **Kapanış sınırı (ADR-004 eki, 2026-11-24).** `serve` her sinyalde dinleyiciyi yeniden bağlar ve `wrap`'teki gibi aynı emit'in
+  birden çok dinleyiciye ulaşmasını tek istek sayar (yalnız ilki yeniden bağlar: dinleyiciler çoğalmaz). Upstream'leri durdurma
+  ilk sinyalden en çok 10 sn (`SHUTDOWN_DEADLINE_MS`); ardından son adımlar (son checkpoint denemesi, kilit bırakma, telemetri
+  flush'ı: en çok ~3 sn) birkaç sn daha sürebilir. Süre dolarsa ya da ikinci sinyal gelirse (`StopRequest.hurry`)
+  `shutdown_forced` yazılır, `gateway.kill()` kendi başlattığı stdio child'ları SIGKILL'ler (bitmesi en çok 1,5 sn beklenir),
+  `finally` zinciri son adımları yapar, `CliContext.exitSoon` (main.ts: 1 sn sonra `process.exit()`, `unref`'li zamanlayıcı)
+  süreci bitirir; çıkış kodu 0 (kapanış istendi). Üçüncü ve sonraki sinyaller bir şey değiştirmez.
+  Oturumu düşen (`DELETE`, boşta kalma, upstream ölümü) legacy upstream'inin child'ı SDK'nın adımlarıyla (2–4 sn) kapanır;
+  `onDrop` child'ı kapanıştan önce not eder ve oturumu `leaving` kümesine alır, gateway `close()` bunları hemen kapatmaya başlatır
+  (cevap bekleyen oturumun grace süresi atlanır) ve en çok 8 sn bekler; `kill()` onlara da ulaşır. Önceki halde `serve_stopped`
+  hemen yazılıyor, `exitSoon` merdiveni yarıda kesip child'ı yetim bırakıyordu (tur 5 bulgusu).
+  `gateway.kill()` yalnız hâlâ çalışan child'lara gönderir. `ConnectOptions.track` iki şey verir: transport kapanınca (boruları
+  kapanınca; SDK `onclose`'u child'ın `close` olayında çağırır) çözülen bir promise, ve `UpstreamChild.snapshot()`: kapanıştan
+  önce alınan pid ile sürecin çıkıp çıkmadığı (`exit` durumu; SDK'nın `_process` alanından defansif okunur, şekil beklenmedikse
+  "çalışıyor" sayılır ve yalnız promise geçerlidir). "Çıktı" yalnız sayısal `exitCode` ya da dizgi `signalCode` ile kabul edilir; `undefined`/başka tür/okuma hatası "çalışıyor" ve öldürülür. Sarmalayıcı ölüp torun boruyu tutuyorsa transport kapanmaz ama süreç çıkmıştır:
+  o pid'e sinyal gitmez. Testi `http-gateway-kill.test.ts` (doğrudan child ve `sh -c` sarmalayıcı).
+- **Torun süreç.** Kapanış yalnız doğrudan child'a ulaşır. `sh -c '...; true'`, `npx` gibi sarmalayıcılarda sunucu torundur ve iki
+  komutta da durmaz. Torun stdout borusunu açık tutarak event loop'u canlı tutar: `serve` buna rağmen süreci bitirir
+  (`exitSoon`), `wrap` torun boruyu bırakana kadar çalışmayı sürdürebilir (`wrap.ts` bu fazda dokunulmaz). Fark ve sonuç README'de.
+  `gateway.kill()` yoklamanın kısa ömürlü kardeş sürecine ulaşmaz (SDK onu ~1 sn içinde toplar; hurry sonrası bu kadar beklenir).
+- `gateway.close()` açılmakta olan bağlantıların (paylaşılan modern bağlantı ve açılan legacy oturumları) bitmesini en çok
+  8 sn (`ABANDON_WAIT_MS`) bekler; `serve_stopped` ve kilit bırakma upstream öldükten sonra gelir. Süre upstream'e bağlıdır:
+  kardeş yoklama süreci ~1 sn, `initialize`'da takılan ~2 sn, SIGTERM'i de yok sayan ~4 sn. `openLegacy` sinyal alır; kapanış
+  sırasında biten bağlantıdan oturum açılmaz. İstemci 503 almaz: dinleyici önce kapanır (`closeAllConnections`), bağlantısı kesilir.
+- **Ad çevirisi.** `wrapAuditFileName(ad)`: `[^A-Za-z0-9._-]` → `_`, 64 karakter, boşsa `server`; sonuç yazılan addan
+  farklıysa dosya adı `audit-<ad>-<sha256(ad)[0:8]>.jsonl` olur. Değişmeyen adların yolu (`audit-a_b.jsonl`) eskisi gibidir.
+  `audit verify|show --server` aynı fonksiyonu kullanır (`resolveAuditPath`). Eşleme pratikte birebirdir. Bilinen
+  istisnalar: kullanıcının başka bir adın hash'ini adın sonuna kendisinin yazması (`a_b-<hash8>`); büyük/küçük harfi ayırmayan
+  dosya sisteminde (macOS varsayılanı) `Mail` ile `mail` aynı dosya olur ve ikincisini kilit reddeder (sade adların yolu
+  değişmeyeceği için hash eklenmez); `wrap --name ''` kabul edilir ama `audit verify --server ''` boş değeri reddeder, o log yol
+  verilerek doğrulanır (`wrap.ts` bu fazda dokunulmaz).
+- **Spawn hatası.** Komut satırındaki (`serve -- <komut>`) bulunamayan ya da çalıştırma izni olmayan komut `EXIT.runtime` (70).
+  Politikadaki `servers.<ad>.upstream.command` aynı durumda `EXIT.policy` (3) kalır (kullanıcı kararı, ADR-011 eki; `lock --server`
+  aynı davranışı sınar). İzni olup spawn'da başarısız olan komut (`#!` satırı olmayan yorumlayıcıyı gösteren betik) kapsam
+  dışı: `serve` açılır, upstream `unavailable` raporlanır. Bayrak ve politika hataları değişmedi. `wrap` zaten 70'ti.
+- **Changeset'ler.** `audit-chain-continuity.md` ve `v0-2-0-p1.md` tek yazar kilidine göre düzeltildi (artık "çatallanır, kendi
+  `audit.path`'ini ver" demiyor). Yeni: `wrap-signals.md` (Faz 03), `serve-startup-signal.md`, `audit-name-hash.md`,
+  `serve-spawn-exit-code.md` (hepsi `patch`).
+- Testler: `serve-process.test.ts` (gerçek süreç: EOF'u yok sayan ve hiç cevap vermeyen upstream, SIGTERM ve SIGINT; echo
+  sunucusuyla da), `upstream.test.ts` (signal), `audit-writer.test.ts` ve `audit-lock-process.test.ts` (ad çakışması),
+  `serve.test.ts` (70). Fix turu: açılan legacy oturum, `initialize`'da takılan upstream, art arda sinyaller ve
+  kapanışın upstream ölmeden bitmemesi için `serve-process.test.ts`'e senaryolar.

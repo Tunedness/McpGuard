@@ -127,6 +127,82 @@ function commandTarget(
   return { command, args };
 }
 
+/**
+ * How long stopping the upstreams may take, from the first signal (ADR-004, 2026-11-24
+ * amendment); the last steps (final checkpoint, lock, telemetry flush) come after it.
+ */
+export const SHUTDOWN_DEADLINE_MS = 10_000;
+/** What a hurried stop still waits for the closing to end, once the children are killed. */
+const FORCED_STOP_GRACE_MS = 1_500;
+
+/** What {@link stopRequest} gives: the operator's requests to stop, as the stop sees them. */
+export interface StopRequest {
+  /** Whether a SIGINT/SIGTERM has come. */
+  requested(): boolean;
+  /** Settles on the first request. */
+  readonly signalled: Promise<void>;
+  /** Settles on the second request, or when the stop has taken `deadlineMs` since the first. */
+  readonly hurry: Promise<void>;
+  /** The stop is over: the deadline no longer runs. */
+  done(): void;
+}
+
+/**
+ * The operator's requests to stop. Armed at the very start of `serve`, before the audit lock
+ * is taken or anything is spawned, because the default for a signal is to end the process on
+ * the spot, with the lock file left behind and the upstream orphaned. A request made while
+ * the gateway is still starting is a normal stop, as it is for `wrap`.
+ *
+ * `onShutdown` listeners are one-shot, so every request arms a fresh one: a later request,
+ * of either signal, must not find none, because its default would end the process in the
+ * middle of the stop. One signal can reach several of the listeners left behind (they sit
+ * on both signals); they run in the same emit, so those calls are one request, and only the
+ * first of them re-arms, which keeps the listeners from multiplying.
+ *
+ * The stop is bounded: a second request, or `deadlineMs` after the first, settles `hurry`,
+ * and what the stop still owes (the last checkpoint, the lock) is done at once. Later
+ * requests change nothing.
+ */
+export function stopRequest(
+  context: CliContext,
+  deadlineMs: number = SHUTDOWN_DEADLINE_MS,
+): StopRequest {
+  let requests = 0;
+  let counting = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settleFirst: () => void = () => {};
+  let settleHurry: () => void = () => {};
+  const signalled = new Promise<void>((resolve) => {
+    settleFirst = resolve;
+  });
+  const hurry = new Promise<void>((resolve) => {
+    settleHurry = resolve;
+  });
+  const onStop = (): void => {
+    if (!counting) return;
+    counting = false;
+    setImmediate(() => {
+      counting = true;
+    });
+    requests += 1;
+    if (requests === 1) {
+      settleFirst();
+      timer = setTimeout(settleHurry, deadlineMs);
+      timer.unref();
+    } else if (requests === 2) {
+      settleHurry();
+    }
+    context.onShutdown?.(onStop);
+  };
+  context.onShutdown?.(onStop);
+  return {
+    requested: () => requests > 0,
+    signalled,
+    hurry,
+    done: () => clearTimeout(timer),
+  };
+}
+
 /** A server the gateway fronts, and where its definition came from. */
 interface ServerDefinition {
   readonly name: string;
@@ -173,7 +249,7 @@ function serversOf(
     } else if (parsed.command !== undefined) {
       definitions.push({
         name,
-        target: commandTarget(parsed.command, parsed.args, env, EXIT.usage),
+        target: commandTarget(parsed.command, parsed.args, env, EXIT.runtime),
         source: 'command line',
       });
     }
@@ -246,6 +322,9 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
   ] as const) {
     if (value === '') throw new CliError(`${flag} needs a value`);
   }
+
+  // Armed before the lock is taken and before any upstream is spawned (see stopRequest).
+  const stop = stopRequest(context);
 
   const host = parsed.host ?? DEFAULT_HOST;
   const port = parsed.port === undefined ? DEFAULT_PORT : Number(parsed.port);
@@ -486,7 +565,53 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
       });
     }
 
-    const probed = await gateway.probe();
+    /**
+     * Stops the listener and the upstreams, within the stop's deadline. A second request or
+     * the deadline ends the wait: the children the gateway started are killed, and what is
+     * still owed (the last checkpoint, the lock) is done at once, which is the `finally`
+     * below. A grandchild of a wrapped upstream (`sh -c`, `npx`) is not reached and may
+     * outlive the process.
+     */
+    const stopGateway = async (): Promise<void> => {
+      const closing = (async () => {
+        await endpoint.close();
+        await gateway.close();
+      })();
+      closing.catch(() => {});
+      const hurried = await Promise.race([closing.then(() => false), stop.hurry.then(() => true)]);
+      if (hurried) {
+        out('shutdown_forced', {});
+        gateway.kill();
+        // The children are gone; what still ends (the probe's short-lived sibling is reaped by
+        // the SDK within about a second) gets a moment, not the rest of the deadline.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          closing,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, FORCED_STOP_GRACE_MS);
+            timer.unref();
+          }),
+        ]);
+        clearTimeout(timer);
+      }
+    };
+
+    // The probe starts every stdio upstream and can take a while; a stop that arrives
+    // meanwhile ends it. `gateway.close()` abandons the opening, so an upstream that
+    // ignores the end of its stdin is stopped too, and the lock is released below.
+    let probeResult: Awaited<ReturnType<typeof gateway.probe>> | undefined;
+    if (!stop.requested()) {
+      const probing = gateway.probe();
+      probing.catch(() => {});
+      probeResult = await Promise.race([probing, stop.signalled.then(() => undefined)]);
+    }
+    if (probeResult === undefined) {
+      out('shutdown_requested', {});
+      await stopGateway();
+      out('serve_stopped', { servers: definitions.map((definition) => definition.name) });
+      return EXIT.ok;
+    }
+    const probed = probeResult;
     const shownHost = endpoint.host.includes(':') ? `[${endpoint.host}]` : endpoint.host;
     out('serve_started', {
       host: endpoint.host,
@@ -513,12 +638,9 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
     });
 
     // Runs until the process is asked to stop.
-    await new Promise<void>((resolve) => {
-      if (context.onShutdown === undefined) return;
-      context.onShutdown(resolve);
-    });
-    await endpoint.close();
-    await gateway.close();
+    await stop.signalled;
+    out('shutdown_requested', {});
+    await stopGateway();
     out('serve_stopped', { servers: definitions.map((definition) => definition.name) });
     return EXIT.ok;
   } finally {
@@ -534,6 +656,10 @@ export async function runServe(context: CliContext, argv: readonly string[]): Pr
         // batch has filled would otherwise lose its security events (ADR-007), the one a
         // failed final checkpoint raises included. Bounded, and never throws.
         await flushTelemetryAtClose({ checkpoint: checkpointSink, otlp });
+        stop.done();
+        // Asked to stop and everything is done: leave, even if a grandchild of an upstream
+        // still holds a pipe that would keep the process alive.
+        if (stop.requested()) context.exitSoon?.();
       }
     }
   }

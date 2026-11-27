@@ -2,11 +2,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { run } from '../cli.js';
 import { EXIT } from '../errors.js';
 import { type CliContext, StringWriter } from '../io.js';
-import { DEFAULT_HOST, DEFAULT_PORT, isLoopbackHost } from './serve.js';
+import {
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  isLoopbackHost,
+  SHUTDOWN_DEADLINE_MS,
+  stopRequest,
+} from './serve.js';
 
 /**
  * `serve`, in this process: what it refuses to start on, and what it binds when
@@ -83,11 +89,25 @@ describe('what serve refuses to start on', () => {
     ['a port that is not a number', ['--port', 'eighty', '--', 'node', ECHO], 'not a port number'],
     ['a port out of range', ['--port', '70000', '--', 'node', ECHO], 'not a port number'],
     ['a name that cannot be a path segment', ['--name', 'a/b', '--', 'node', ECHO], 'URL path'],
-    ['a command that is not there', ['--', 'no-such-command-anywhere'], 'not found'],
   ])('%s', async (_label, argv, message) => {
     const { ctx, stderr } = context(argv);
     expect(await run(ctx)).toBe(EXIT.usage);
     expect(stderr.text).toContain(message);
+  });
+
+  it('a command that is not there is a runtime failure, as it is for wrap (ADR-011, 2026-11-24 amendment)', async () => {
+    const served = context(['--', 'no-such-command-anywhere']);
+    expect(await run(served.ctx)).toBe(EXIT.runtime);
+    expect(served.stderr.text).toContain('"no-such-command-anywhere" was not found');
+    expect(served.stderr.text).not.toContain('serve_started');
+
+    const wrapped = context([]);
+    const wrapContext = {
+      ...wrapped.ctx,
+      argv: ['wrap', '--name', 'x', '--', 'no-such-command-anywhere'],
+    };
+    expect(await run(wrapContext)).toBe(EXIT.runtime);
+    expect(wrapped.stderr.text).toContain('"no-such-command-anywhere" was not found');
   });
 
   it('a bind that is reachable from the network, without a token and the hostnames it answers to', async () => {
@@ -328,4 +348,91 @@ describe('serving several servers', () => {
     stop();
     expect(await running).toBe(EXIT.ok);
   }, 30_000);
+});
+
+describe('stopRequest (the stop is bounded: ADR-004, 2026-11-24 amendment)', () => {
+  /** A context that remembers every listener, as a process remembers its signal listeners. */
+  function armed() {
+    const listeners: (() => void)[] = [];
+    const ctx = {
+      onShutdown: (listener: () => void) => listeners.push(listener),
+    } as unknown as CliContext;
+    /** One signal: it reaches every listener that is armed, and each is spent once called. */
+    const signal = (): void => {
+      for (const listener of listeners.splice(0)) listener();
+    };
+    return { ctx, listeners, signal };
+  }
+  const settled = async (promise: Promise<void>): Promise<boolean> => {
+    let done = false;
+    void promise.then(() => {
+      done = true;
+    });
+    for (let tick = 0; tick < 5; tick++) await Promise.resolve();
+    return done;
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('settles hurry on the second request, and not on the first', async () => {
+    const { ctx, signal } = armed();
+    const stop = stopRequest(ctx);
+    expect(stop.requested()).toBe(false);
+    signal();
+    expect(stop.requested()).toBe(true);
+    await stop.signalled;
+    expect(await settled(stop.hurry)).toBe(false);
+    await new Promise((resolve) => setImmediate(resolve));
+    signal();
+    expect(await settled(stop.hurry)).toBe(true);
+    stop.done();
+  });
+
+  it('settles hurry when the deadline has passed since the first request', async () => {
+    vi.useFakeTimers();
+    const { ctx, signal } = armed();
+    const stop = stopRequest(ctx);
+    signal();
+    await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS - 1);
+    expect(await settled(stop.hurry)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await settled(stop.hurry)).toBe(true);
+  });
+
+  it('does not run the deadline once the stop is over', async () => {
+    vi.useFakeTimers();
+    const { ctx, signal } = armed();
+    const stop = stopRequest(ctx);
+    signal();
+    stop.done();
+    await vi.advanceTimersByTimeAsync(SHUTDOWN_DEADLINE_MS * 2);
+    expect(await settled(stop.hurry)).toBe(false);
+  });
+
+  it('counts the listeners one signal reaches as one request, and re-arms only once for them', async () => {
+    const { ctx, listeners } = armed();
+    const stop = stopRequest(ctx);
+    // The listener sits on SIGINT and SIGTERM alike: both calls belong to one request.
+    const [first] = listeners;
+    expect(listeners.length).toBe(1);
+    (first as () => void)();
+    (first as () => void)();
+    expect(listeners.length).toBe(2);
+    expect(await settled(stop.hurry)).toBe(false);
+    stop.done();
+  });
+
+  it('does not let the listeners multiply when the signals alternate', async () => {
+    const { ctx, listeners, signal } = armed();
+    const stop = stopRequest(ctx);
+    for (let i = 0; i < 40; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      signal();
+    }
+    // One signal spends them all and each request arms one: the count stays where it began.
+    expect(listeners.length).toBeLessThanOrEqual(2);
+    stop.done();
+  });
 });

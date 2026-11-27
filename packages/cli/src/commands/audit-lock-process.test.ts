@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -221,6 +222,36 @@ describe('a policy that sets no audit.path', () => {
     expect(ambiguous.status).toBe(2);
     expect(ambiguous.stderr).toContain('audit-alpha.jsonl');
     expect(ambiguous.stderr).toContain('--server');
+  }, 60_000);
+
+  it('gives names that differ only in characters a file name cannot hold a log each, and finds each by --server', async () => {
+    const cwd = scenario('names-by-hash');
+    const hash8 = (name: string): string =>
+      createHash('sha256').update(name).digest('hex').slice(0, 8);
+    const files = new Map([
+      ['a/b', `audit-a_b-${hash8('a/b')}.jsonl`],
+      ['a_b', 'audit-a_b.jsonl'],
+      ['a b', `audit-a_b-${hash8('a b')}.jsonl`],
+    ]);
+    const running: Wrapped[] = [];
+    try {
+      // All three at once: before the file names told them apart, the second was refused.
+      for (const name of files.keys()) running.push(await openWrap(cwd, name));
+    } finally {
+      for (const wrapped of running) await wrapped.close();
+    }
+
+    expect(readdirSync(join(cwd, '.mcpguard')).sort()).toEqual([...files.values()].sort());
+    for (const [name, file] of files) {
+      const records = recordsOf(cwd, file);
+      expect(records.length).toBeGreaterThan(0);
+      expect(
+        records.every((record) => (record as { serverName?: string }).serverName === name),
+      ).toBe(true);
+      const verify = main(cwd, 'audit', 'verify', '--server', name);
+      expect(verify.stdout).toContain('audit chain intact');
+      expect(verify.status).toBe(0);
+    }
   }, 60_000);
 
   it('gives two wraps without --name and with different commands a log each, and says which', async () => {

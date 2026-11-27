@@ -323,6 +323,15 @@ own:
 | `wrap` without `--name` | `.mcpguard/audit-<command>-<hash8>.jsonl` |
 | `serve` | `.mcpguard/audit.jsonl` |
 
+A `--name` is turned into a file name by replacing every character other than letters,
+digits, `.`, `_` and `-` with `_` and cutting it at 64 characters. When that changes the
+name, the first 8 hex characters of the name's SHA-256 are appended
+(`audit-<name>-<hash8>.jsonl`), so `a/b`, `a b` and `a_b` are three logs, not one;
+a name that needs no change keeps its plain file name. `audit verify --server <name>`
+applies the same rule. Two limits: `wrap --name ''` is accepted but `--server ''` is not,
+so give the path of that log; and on a file system that ignores case (macOS by default)
+`Mail` and `mail` are the same file, so the second is refused by the lock.
+
 Without `--name`, `<command>` is the base name of the upstream command (or of its first
 script argument, for `node server.mjs`; for `env KEY=value server`, the program after the
 assignments) and `<hash8>` is the first 8 hex characters of
@@ -351,8 +360,31 @@ already owes the client (for at most 10 seconds), stops the wrapped server (poli
 first, then by force), publishes the last checkpoint, releases the lock and exits 0. A
 second signal kills the wrapped server at once and ends the wait; later ones change
 nothing. A client that hangs up ends the session the same way. If the wrapped server
-itself dies, `wrap` exits 70. `serve` also publishes a final checkpoint when it shuts
-down. A process that wrote no record publishes none.
+itself dies, `wrap` exits 70. A process that wrote no record publishes none.
+
+**Stopping `serve`.** `serve` handles SIGINT and SIGTERM from the moment it starts, before
+it takes the audit lock and before any upstream is spawned. One that arrives while it is
+still finding out which protocol era its upstreams speak (which starts every stdio
+upstream and can take seconds) is a normal stop, as it is for `wrap`: the opening of the
+upstreams is abandoned, so an upstream that ignores the end of its stdin is stopped too
+even if it never answered, the final checkpoint is published, the lock is released and
+`serve` exits 0. A legacy client that is opening a session at that moment has its
+connection closed and its upstream connection abandoned too. One that arrives later closes
+the listener and the upstreams the same way, the upstream of a session that its client has
+just deleted (or that went idle) included: the exit comes after that child is gone too.
+
+The stop is bounded: stopping the upstreams takes **at most 10 seconds**, counted from
+the first signal. The last steps (the final checkpoint attempt, releasing the lock, and
+sending the telemetry that is still waiting, bounded as described below) then take a few
+seconds more. When the 10 seconds have passed, or when a second signal arrives, `serve`
+kills the upstream processes it started, does those last steps and ends the process,
+still with exit code 0, since the stop was asked for; `shutdown_forced` is written to
+stderr. Signals after the second change nothing. This reaches only the process `serve`
+started: **an upstream that is run through a wrapper (`sh -c '...'`, `npx`) is a
+grandchild, and it can outlive `serve`** and keep running without a parent; `wrap` does not
+stop it either. Run the server directly (or `exec` it in the wrapper) when that matters.
+The difference is what the command does about it: `serve` ends its process regardless,
+while `wrap` can keep running until the grandchild lets go of the pipe it holds.
 
 When the checkpoints go to syslog, the final one gets up to 1 second to fail or not,
 telemetry or no telemetry: a refusal that arrives after the write is reported, and a
@@ -385,7 +417,7 @@ with it, and the original error still reaches the client. The record format and
 | 3 | A policy file that does not validate. |
 | 4 | A ruleset that does not validate, or whose digest does not match. |
 | 5 | The guarded server changed its manifest, the audit chain is broken, or `scan` found the file flagged or blocked. |
-| 70 | The guarded server or the run itself failed. A `wrap` whose upstream dies exits 70, and so does a start-up refused by the audit lock. |
+| 70 | The guarded server or the run itself failed. A `wrap` whose upstream dies exits 70, and so does a start-up refused by the audit lock. A command that cannot be found or is not executable exits 70 for `wrap` and for `serve -- <command>` alike; the same command defined in the policy (`servers.<name>.upstream`) is a policy error (3). A command that is executable but fails when it is spawned (a script whose `#!` line names a missing interpreter) is not covered: `serve` starts and reports that upstream as unavailable. |
 
 ## The tier-2 judge (opt-in)
 

@@ -45,6 +45,70 @@ export interface ConnectOptions {
   /** The proxy's own name, presented to the upstream as `clientInfo`. */
   readonly clientName: string;
   readonly maxResponseBytes?: number | undefined;
+  /**
+   * Abandons the attempt: the connection being opened is closed (a stdio child is stopped,
+   * the end of its stdin ignored or not) and the connect fails. Aborted before the call,
+   * nothing is started.
+   */
+  readonly signal?: AbortSignal | undefined;
+  /**
+   * Told of a stdio upstream's child as soon as its transport is built. How a gateway that is
+   * told to hurry finds the children it has to kill. `ended` settles when the transport closes,
+   * which is when the child's pipes are closed and not when the child exits: a wrapper that
+   * died while its own child holds the pipe is still running as far as `ended` can tell, which
+   * is what {@link UpstreamChild.snapshot} is for. (The SDK's short-lived probe sibling is not
+   * among them: it is reaped by the SDK within about a second of an abandoned opening.)
+   */
+  readonly track?: ((child: UpstreamChild, ended: Promise<void>) => void) | undefined;
+}
+
+/** A stdio upstream's child, as a gateway that has to stop it sees it. */
+export interface UpstreamChild {
+  /** Whether the transport is gone (collected): nothing more will be heard of this child. */
+  readonly collected: boolean;
+  /**
+   * The child as it is now, kept: its pid, and whether the process has exited (not whether its
+   * pipes have closed, which a grandchild can hold open long after). Taken before a transport
+   * is closed, because a closed one forgets its child. `undefined` when it has not started.
+   */
+  snapshot(): { readonly pid: number; exited(): boolean } | undefined;
+}
+
+/** What of the SDK's child process handle is read: the exit state. */
+interface ProcessHandle {
+  readonly exitCode: unknown;
+  readonly signalCode: unknown;
+}
+
+/**
+ * The stdio transport's process handle, which the SDK keeps in a field of its own (`_process`)
+ * and does not export. Read defensively: a transport that does not look as expected yields no
+ * handle, and the pid is then taken as running until the transport closes.
+ */
+function processOf(transport: object): ProcessHandle | undefined {
+  try {
+    const handle = (transport as { _process?: unknown })._process;
+    if (typeof handle !== 'object' || handle === null) return undefined;
+    const candidate = handle as ProcessHandle;
+    // Only a handle that says how it ended, in the shape the runtime gives, is believed.
+    return 'exitCode' in candidate && 'signalCode' in candidate ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the process has exited: it has a numeric exit code or was ended by a signal. Anything
+ * else (still running, a field of another shape, a read that fails) is "running", and the
+ * process is signalled: killing one that has gone is harmless, sparing one that has not is not.
+ */
+function hasExited(handle: ProcessHandle | undefined): boolean {
+  if (handle === undefined) return false;
+  try {
+    return typeof handle.exitCode === 'number' || typeof handle.signalCode === 'string';
+  } catch {
+    return false;
+  }
 }
 
 /** Raised when an upstream HTTP response outgrows `maxResponseBytes`. */
@@ -116,9 +180,37 @@ function supportedRevisionsOf(error: unknown): readonly string[] | undefined {
   return undefined;
 }
 
+/**
+ * How long a close waits for the openings it abandoned to end. An abandoned stdio opening is
+ * stopped by the SDK's own ladder (end of stdin, SIGTERM, SIGKILL, a couple of seconds each),
+ * so this is a bound, not an expectation: a stuck one must not hold the gateway's exit.
+ */
+export const ABANDON_WAIT_MS = 8_000;
+
+/** Resolves when every promise has settled, or after `ms`, whichever is first. Never rejects. */
+export async function settledWithin(
+  promises: readonly Promise<unknown>[],
+  ms: number,
+): Promise<void> {
+  if (promises.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(promises),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Connects an upstream `Client` in `options.era`, or throws. */
 export async function connectUpstream(options: ConnectOptions): Promise<Client> {
-  const { target, era } = options;
+  const { target, era, signal } = options;
+  signal?.throwIfAborted();
   const transport =
     'url' in target
       ? new StreamableHTTPClientTransport(new URL(target.url), {
@@ -134,6 +226,35 @@ export async function connectUpstream(options: ConnectOptions): Promise<Client> 
           stderr: 'inherit',
           ...(target.env !== undefined ? { env: target.env } : {}),
         });
+  if (!('url' in target) && options.track !== undefined) {
+    // The client chains a handler set before `connect`, so this is told when the transport
+    // closes, whoever closed it. The SDK does that when the child's pipes have closed, which a
+    // grandchild that holds them can put off long after the child itself has exited.
+    const ended = new Promise<void>((resolve) => {
+      transport.onclose = resolve;
+    });
+    // The transport is held weakly: whoever tracks the child does not keep it alive.
+    const weak = new WeakRef(transport as StdioClientTransport);
+    options.track(
+      {
+        get collected() {
+          return weak.deref() === undefined;
+        },
+        snapshot() {
+          try {
+            const held = weak.deref();
+            const pid = held?.pid ?? null;
+            if (held === undefined || pid === null) return undefined;
+            const handle = processOf(held);
+            return { pid, exited: () => hasExited(handle) };
+          } catch {
+            return undefined;
+          }
+        },
+      },
+      ended,
+    );
+  }
   const client = new Client(
     { name: options.clientName, version: '0.0.0' },
     {
@@ -145,6 +266,15 @@ export async function connectUpstream(options: ConnectOptions): Promise<Client> 
       ...(era === 'modern' ? { versionNegotiation: { mode: 'auto' as const } } : {}),
     },
   );
+  // An opening that is still going on when the caller gives up is ended by closing it. The
+  // SDK probes a stdio upstream on a sibling process before the client owns any transport,
+  // and only a close of the transport itself reaches that probe; once the client has the
+  // transport, closing the client is what ends the request in flight.
+  const abandon = (): void => {
+    transport.close().catch(() => {});
+    client.close().catch(() => {});
+  };
+  signal?.addEventListener('abort', abandon, { once: true });
   try {
     await client.connect(transport);
     assertSameEra(era, client.getProtocolEra() ?? 'legacy');
@@ -163,6 +293,8 @@ export async function connectUpstream(options: ConnectOptions): Promise<Client> 
       }
     }
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', abandon);
   }
   return client;
 }
@@ -197,7 +329,8 @@ export async function endUpstreamSession(client: Client, timeoutMs = 2_000): Pro
 
 /** How a shared upstream is built. */
 export interface SharedUpstreamOptions {
-  readonly connect: () => Promise<Client>;
+  /** Opens the connection; `signal` aborts when the upstream is closed while it is opening. */
+  readonly connect: (signal: AbortSignal) => Promise<Client>;
   readonly clock: () => number;
   /** The first back-off after a failed connect, doubled on each failure up to the cap. */
   readonly backoffMs?: number | undefined;
@@ -226,6 +359,7 @@ export class SharedUpstream {
   #failure: { readonly error: Error; readonly retryAt: number } | undefined;
   #failures = 0;
   #closed = false;
+  readonly #closing = new AbortController();
 
   constructor(options: SharedUpstreamOptions) {
     this.#options = options;
@@ -245,7 +379,7 @@ export class SharedUpstream {
       throw this.#failure.error;
     }
     const attempt = this.#options
-      .connect()
+      .connect(this.#closing.signal)
       .then((client) => {
         if (this.#closed) {
           client.close().catch(() => {});
@@ -280,9 +414,17 @@ export class SharedUpstream {
     return attempt;
   }
 
-  /** Closes the connection and refuses further use. */
+  /**
+   * Closes the connection and refuses further use. A connection still being opened is
+   * abandoned through the signal `connect` was given: a gateway that is stopped while it
+   * probes its upstream must not leave the upstream behind. This returns once that attempt
+   * has ended (a stdio child is stopped by then), or after {@link ABANDON_WAIT_MS}; an
+   * attempt that finishes first is closed.
+   */
   async close(): Promise<void> {
     this.#closed = true;
+    this.#closing.abort();
+    if (this.#connecting !== undefined) await settledWithin([this.#connecting], ABANDON_WAIT_MS);
     const client = this.#client;
     this.#client = undefined;
     await client?.close().catch((error: unknown) => {

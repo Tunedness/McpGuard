@@ -8,12 +8,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { type AuditRecord, verifyChain } from '@tunedness/mcpguard-core';
-import {
-  DEFAULT_AUDIT_DIR,
-  resolveAuditPath,
-  SERVE_AUDIT_FILE,
-  wrapAuditFileName,
-} from '../audit-writer.js';
+import { DEFAULT_AUDIT_DIR, resolveAuditPath, SERVE_AUDIT_FILE } from '../audit-writer.js';
 import { loadPolicy } from '../config.js';
 import { CliError, EXIT } from '../errors.js';
 import { type CliContext, writeLines } from '../io.js';
@@ -27,8 +22,9 @@ export function auditHelp(): string[] {
     '  show     Print the records.',
     '',
     "Which log: a path argument, else the policy's audit.path, else the log of the",
-    'wrap server --server <name> (.mcpguard/audit-<name>.jsonl), else the only log',
-    'under .mcpguard/ when there is just one.',
+    'wrap server --server <name> (.mcpguard/audit-<name>.jsonl; a name with characters other',
+    'than letters, digits, `.`, `_` and `-` gets the first 8 hex of its SHA-256 appended), else',
+    'the only log under .mcpguard/ when there is just one.',
   ];
 }
 
@@ -114,7 +110,7 @@ function onlyDefaultLog(dir: string): string {
       exitCode: EXIT.usage,
       hints: [
         'name the log: mcpguard audit verify --server <name>, or give its path',
-        `a wrap server's log is ${DEFAULT_AUDIT_DIR}/${wrapAuditFileName('<name>')}`,
+        `a wrap server's log is ${DEFAULT_AUDIT_DIR}/audit-<name>.jsonl`,
       ],
     });
   }

@@ -1,6 +1,17 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Client } from '@modelcontextprotocol/client';
-import { describe, expect, it } from 'vitest';
-import { limitedFetch, SharedUpstream, UpstreamResponseTooLarge } from './upstream.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  ABANDON_WAIT_MS,
+  connectUpstream,
+  limitedFetch,
+  SharedUpstream,
+  type UpstreamChild,
+  UpstreamResponseTooLarge,
+} from './upstream.js';
 
 /** A stand-in for a connected client: all `SharedUpstream` needs of it is `close` and `onclose`. */
 function fakeClient(): Client & { drop(): void; closed: boolean } {
@@ -157,9 +168,151 @@ describe('SharedUpstream', () => {
     });
     const pending = shared.get();
     const settled = pending.catch((error: Error) => error.message);
-    await shared.close();
+    // A close waits for the opening it abandoned; this stub only ends when it is told to.
+    const closing = shared.close();
     finish();
+    await closing;
     expect(await settled).toMatch(/shutting down/);
     expect(client.closed).toBe(true);
+  });
+  it('abandons a connection that is still opening when it is closed', async () => {
+    let signal: AbortSignal | undefined;
+    const shared = new SharedUpstream({
+      clock: () => 0,
+      connect: (given) => {
+        signal = given;
+        return new Promise<Client>((_resolve, reject) => {
+          given.addEventListener('abort', () => reject(new Error('abandoned')), { once: true });
+        });
+      },
+    });
+    const pending = shared.get();
+    const settled = pending.catch((error: Error) => error.message);
+    expect(signal?.aborted).toBe(false);
+    await shared.close();
+    expect(signal?.aborted).toBe(true);
+    expect(await settled).toBe('abandoned');
+  });
+
+  it('does not wait forever for an opening that ignores the signal', async () => {
+    const shared = new SharedUpstream({
+      clock: () => 0,
+      connect: () => new Promise<Client>(() => {}),
+    });
+    void shared.get().catch(() => {});
+    vi.useFakeTimers();
+    try {
+      const closing = shared.close();
+      await vi.advanceTimersByTimeAsync(ABANDON_WAIT_MS);
+      await closing;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('connectUpstream', () => {
+  it('starts nothing when it is already abandoned', async () => {
+    const abandoned = AbortSignal.abort(new Error('stop'));
+    await expect(
+      connectUpstream({
+        target: { command: 'definitely-not-a-command', args: [] },
+        era: 'modern',
+        clientName: 'test',
+        signal: abandoned,
+      }),
+    ).rejects.toThrow('stop');
+  });
+});
+
+describe('how a tracked child tells whether its process has exited', () => {
+  const UPSTREAM = join(
+    dirname(fileURLToPath(import.meta.url)),
+    'testing',
+    'lifecycle-upstream.mjs',
+  );
+
+  /** Connects a real stdio upstream and hands back what `track` was given, with a way to dress the SDK's process handle. */
+  async function tracked() {
+    const dir = mkdtempSync(join(tmpdir(), 'mcpguard-tracked-'));
+    let child: UpstreamChild | undefined;
+    const client = await connectUpstream({
+      target: {
+        command: process.execPath,
+        args: [UPSTREAM],
+        env: { PID_FILE: join(dir, 'pids') },
+      },
+      era: 'modern',
+      clientName: 'test',
+      track: (given) => {
+        child = given;
+      },
+    });
+    const transport = client.transport as unknown as { _process?: unknown };
+    const real = Object.getOwnPropertyDescriptor(transport, '_process');
+    const pid = (transport as { pid: number }).pid;
+    return {
+      child: child as UpstreamChild,
+      pid,
+      /** Makes the transport's `_process` read as `shape` until `done`. */
+      dress: (shape: PropertyDescriptor) => Object.defineProperty(transport, '_process', shape),
+      async done() {
+        if (real !== undefined) Object.defineProperty(transport, '_process', real);
+        await client.close();
+        rmSync(dir, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('says running for a live child, and exited for one the runtime reports as ended', async () => {
+    const t = await tracked();
+    try {
+      expect(t.child.snapshot()?.exited()).toBe(false);
+      t.dress({ value: { pid: t.pid, exitCode: 0, signalCode: null }, configurable: true });
+      expect(t.child.snapshot()?.exited()).toBe(true);
+      t.dress({ value: { pid: t.pid, exitCode: null, signalCode: 'SIGKILL' }, configurable: true });
+      expect(t.child.snapshot()?.exited()).toBe(true);
+    } finally {
+      await t.done();
+    }
+  });
+
+  it.each([
+    ['undefined fields', { pid: 0, exitCode: undefined, signalCode: undefined }],
+    ['fields of another type', { pid: 0, exitCode: '0', signalCode: 7 }],
+    ['no exit fields at all', { pid: 0 }],
+  ])('takes a handle with %s as running, so the child is signalled', async (_label, shape) => {
+    const t = await tracked();
+    try {
+      t.dress({ value: { ...shape, pid: t.pid }, configurable: true });
+      const noted = t.child.snapshot();
+      expect(noted?.pid).toBe(t.pid);
+      expect(noted?.exited()).toBe(false);
+    } finally {
+      await t.done();
+    }
+  });
+
+  it('does not throw when reading the handle does, and takes the child as running', async () => {
+    const t = await tracked();
+    try {
+      // The pid is read from the handle too, so it is given once and the reads after it fail.
+      let reads = 0;
+      const handle = {
+        pid: t.pid,
+        get exitCode(): number | null {
+          reads += 1;
+          throw new Error('unreadable');
+        },
+        signalCode: null,
+      };
+      t.dress({ value: handle, configurable: true });
+      const noted = t.child.snapshot();
+      expect(noted?.pid).toBe(t.pid);
+      expect(noted?.exited()).toBe(false);
+      expect(reads).toBeGreaterThan(0);
+    } finally {
+      await t.done();
+    }
   });
 });

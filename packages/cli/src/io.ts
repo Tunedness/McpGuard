@@ -29,6 +29,13 @@ export interface CliContext {
    * in a context that has no process behind it.
    */
   readonly onShutdown?: ((listener: () => void) => void) | undefined;
+  /**
+   * Ends the process shortly after the command has returned, even if something still keeps
+   * its event loop alive (a grandchild of a wrapped upstream that holds a pipe open). Called by
+   * a command that has done everything it owes and was asked to stop; the exit code the command
+   * returned stands. Absent in a context that has no process behind it.
+   */
+  readonly exitSoon?: (() => void) | undefined;
 }
 
 /** Collects what was written, for tests. */

@@ -23,7 +23,9 @@ import {
   resolveAuditPath,
   wrapAuditFileName,
 } from './audit-writer.js';
+import { run } from './cli.js';
 import { CliError, EXIT } from './errors.js';
+import { StringWriter } from './io.js';
 
 /**
  * The chain outlives the process (ADR-004, 2026-11-22 amendment): a writer opened
@@ -656,10 +658,13 @@ describe('where an audit log goes', () => {
     );
   });
 
+  const hash8 = (name: string): string =>
+    createHash('sha256').update(name).digest('hex').slice(0, 8);
+
   it.each([
-    ['../../etc/passwd', 'audit-.._.._etc_passwd.jsonl'],
-    ['a b/c', 'audit-a_b_c.jsonl'],
-    ['', 'audit-server.jsonl'],
+    ['../../etc/passwd', `audit-.._.._etc_passwd-${hash8('../../etc/passwd')}.jsonl`],
+    ['a b/c', `audit-a_b_c-${hash8('a b/c')}.jsonl`],
+    ['', `audit-server-${hash8('')}.jsonl`],
   ])('keeps the server name %j inside the log directory', (name, file) => {
     expect(wrapAuditFileName(name)).toBe(file);
     expect(resolveAuditPath('/etc/app', undefined, { via: 'wrap', serverName: name })).toBe(
@@ -667,10 +672,77 @@ describe('where an audit log goes', () => {
     );
   });
 
-  it('caps a long server name', () => {
-    expect(wrapAuditFileName('x'.repeat(500)).length).toBeLessThanOrEqual(
-      'audit-'.length + 64 + '.jsonl'.length,
+  it('caps a long server name, and tells it from another that is cut at the same place', () => {
+    const long = wrapAuditFileName('x'.repeat(500));
+    expect(long.length).toBeLessThanOrEqual(
+      'audit-'.length + 64 + '-'.length + 8 + '.jsonl'.length,
     );
+    expect(long).not.toBe(wrapAuditFileName(`${'x'.repeat(499)}y`));
+    expect(long).toBe(`audit-${'x'.repeat(64)}-${hash8('x'.repeat(500))}.jsonl`);
+  });
+
+  it('leaves the file name of a name that needs no change as it was', () => {
+    for (const name of ['mail', 'a_b', 'a.b-c', 'x'.repeat(64), '..']) {
+      expect(wrapAuditFileName(name)).toBe(`audit-${name}.jsonl`);
+    }
+  });
+
+  it('gives a/b, a_b and a b a file each, whichever way round they are asked', () => {
+    const files = ['a/b', 'a_b', 'a b'].map(wrapAuditFileName);
+    expect(new Set(files).size).toBe(3);
+    // The plain name keeps its plain file; the two that were changed carry their hash.
+    expect(files).toEqual([
+      `audit-a_b-${hash8('a/b')}.jsonl`,
+      'audit-a_b.jsonl',
+      `audit-a_b-${hash8('a b')}.jsonl`,
+    ]);
+  });
+});
+
+describe('three wrap servers whose names differ only in characters a file name cannot hold', () => {
+  const names = ['a/b', 'a_b', 'a b'];
+
+  it('write three logs at once, none refused by the lock, and `audit verify --server` finds each', async () => {
+    writeFileSync(join(dir, 'guardpolicy.yaml'), 'version: 1\n');
+    const opened = names.map((serverName) =>
+      openAudit(
+        {
+          path: resolveAuditPath(dir, undefined, { via: 'wrap', serverName }),
+          auditKey: 'k',
+          checkpointEvery: 1000,
+          checkpoint: undefined,
+        },
+        undefined,
+        'wrap-default',
+      ),
+    );
+    try {
+      opened.forEach((entry, index) => {
+        entry.writer.record({ ...fields(0), serverName: names[index] as string }, 'raw');
+      });
+    } finally {
+      for (const entry of opened) {
+        entry.writer.finalCheckpoint();
+        entry.lock.release();
+      }
+    }
+    expect(readdirSync(join(dir, '.mcpguard')).sort()).toEqual(names.map(wrapAuditFileName).sort());
+
+    for (const name of names) {
+      const stdout = new StringWriter();
+      const stderr = new StringWriter();
+      const code = await run({
+        argv: ['audit', 'show', '--server', name],
+        stdout,
+        stderr,
+        env: { PATH: process.env.PATH },
+        cwd: dir,
+      });
+      expect(code, stderr.text).toBe(EXIT.ok);
+      // Each name reads its own log: the one record in it carries that name.
+      expect(stdout.text).toContain(`#0`);
+      expect(stdout.text).toContain(`${name}__echo`);
+    }
   });
 });
 

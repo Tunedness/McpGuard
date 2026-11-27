@@ -88,7 +88,12 @@ export type {
 export { ConnectionPool, SessionPool } from './session-pool.js';
 export type { WrapHandle, WrapOptions } from './stdio-wrap.js';
 export { assertRunnable, wrapStdioServer } from './stdio-wrap.js';
-export type { ConnectOptions, SharedUpstreamOptions, UpstreamTarget } from './upstream.js';
+export type {
+  ConnectOptions,
+  SharedUpstreamOptions,
+  UpstreamChild,
+  UpstreamTarget,
+} from './upstream.js';
 export {
   connectUpstream,
   endUpstreamSession,
