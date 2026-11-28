@@ -149,14 +149,22 @@ describe('HttpGateway.kill', () => {
     const grandchildren = join(dir, 'grandchildren.pid');
     // `sh -c` starts the server in the background, with the pipes it was given, and leaves: the
     // server is the shell's child and holds the stdio the gateway talks through, so the
-    // transport stays open although the process the gateway started is gone.
+    // transport stays open although the process the gateway started is gone. A shell without job
+    // control gives a background command /dev/null for stdin, and dash (`sh` on Debian and
+    // Ubuntu) does so even for an explicit `<&0`; bash keeps the pipe. So the pipe is saved on
+    // fd 3 first and the server's stdin is made from that copy, which every `sh` honours.
     const gateway = createHttpGateway<GatewayCallInput>({
       servers: [
         {
           name: 'wrapped',
           target: {
             command: 'sh',
-            args: ['-c', 'echo $$ >> "$SHELL_PIDS"; "$0" "$1" <&0 &', process.execPath, UPSTREAM],
+            args: [
+              '-c',
+              'exec 3<&0; echo $$ >> "$SHELL_PIDS"; "$0" "$1" <&3 3<&- &',
+              process.execPath,
+              UPSTREAM,
+            ],
             env: { SHELL_PIDS: shells, PID_FILE: grandchildren, MODE: 'stubborn' },
           },
           gates,
