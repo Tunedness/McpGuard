@@ -1,6 +1,6 @@
 {
   "name": "@tunedness/mcpguard-ruleset",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "The McpGuard detection ruleset: injection signatures, lexicons and PII recognisers, versioned independently of the engine that runs them.",
   "license": "Apache-2.0",
   "repository": {

@@ -5,4 +5,4 @@
  * every verdict and every audit record — lives in `index.json` next to the rule
  * files, because the data is what made the decision, not the wrapper around it.
  */
-export const RULESET_PACKAGE_VERSION = '0.1.1';
+export const RULESET_PACKAGE_VERSION = '0.2.0';

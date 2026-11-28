@@ -8,14 +8,13 @@ o faz sırasında ortaya çıkan çelişkileri tutar.
 
 ## Nerede kaldık
 
-**P1 planı bitti; v0.2.0 notları yazıldı, `changeset version` koşulmadı ve publish bekliyor.**
-Paketlerin sürümü hâlâ 0.1.1 (`@tunedness/mcpguard`, `@tunedness/mcpguard-core|detect|ruleset|proxy`).
-`.changeset/` altında beş bekleyen not var: `health-profile`, `server-roles`, `telemetry-syslog`,
-`tier2-judge` (fazların kendi notları) ve `v0-2-0-p1` (Faz 24; `serve`'ü ve sınırlarını anlatan sürüm
-notu, çünkü gateway'in kendi changeset'i yoktu). Hepsi `minor`; `npm run version` onları 0.2.0'a
-çevirir. Sürüm artırımı, tag ve yayın (`release.yml` → `version`, sonra `publish`) kullanıcının; bu
-fazda yapılmadı. 0.1.0 hiç yayımlanmadı; onu anlatan baseline changeset'i 0.1.0 girdisi olarak
-CHANGELOG'da duruyor, 0.1.1 girdisi Faz 14, 15, 25, 26 düzeltmelerini ve yeniden adlandırmayı anlatıyor.
+**v0.2.0 sürümlendi, publish bekliyor.** `changeset version` 2026-11-28'de koşuldu: P1 planının ve
+kapanış/sağlamlık planının 15 changeset'i beş paketi (`@tunedness/mcpguard`,
+`@tunedness/mcpguard-core|detect|ruleset|proxy`) 0.2.0'a taşıdı. Ardından elle: beş `*_VERSION` sabiti
+0.2.0'a, `packages/ruleset/index.json` `engineRange`'i `^0.1.0` → `^0.2.0`'a, ve o anki motoru hedefleyen
+test fixture'larının `engineRange`'i `^0.2.0`'a çekildi (motor 0.x'te minor'u uyumluluk çizgisi sayar).
+Yayın `release.yml`'in `publish` adımıdır ve `npm` environment'ı ile `NPM_TOKEN` secret'ını ister. Hiçbir
+sürüm henüz npm'de yok; 0.1.0 ve 0.1.1 girdileri CHANGELOG'da yayımlanmamış ara sürümler olarak duruyor.
 
 **Faz 29 (audit zinciri süreçler arasında sürer) bitti:** `wrap` ve `serve` açılışta log'un son kaydından devam
 eder; devam ettirilemeyen son satırda `EXIT.integrity` ile durur (bölüm aşağıda). Bu, `.changeset/audit-chain-continuity.md`

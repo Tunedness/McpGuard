@@ -1,6 +1,6 @@
 {
   "name": "@tunedness/mcpguard",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Put a guard in front of your MCP servers. The McpGuard command line entry point.",
   "license": "Apache-2.0",
   "repository": {
@@ -46,10 +46,10 @@
     "clean": "tsc -b --clean"
   },
   "dependencies": {
-    "@tunedness/mcpguard-core": "0.1.1",
-    "@tunedness/mcpguard-detect": "0.1.1",
-    "@tunedness/mcpguard-proxy": "0.1.1",
-    "@tunedness/mcpguard-ruleset": "^0.1.1",
+    "@tunedness/mcpguard-core": "0.2.0",
+    "@tunedness/mcpguard-detect": "0.2.0",
+    "@tunedness/mcpguard-proxy": "0.2.0",
+    "@tunedness/mcpguard-ruleset": "^0.2.0",
     "yaml": "^2.9.1"
   },
   "publishConfig": {

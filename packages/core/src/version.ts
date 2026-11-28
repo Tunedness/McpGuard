@@ -6,4 +6,4 @@
  * `packaging.test.ts` in the CLI fails the build if this diverges from the
  * manifest.
  */
-export const CORE_VERSION = '0.1.1';
+export const CORE_VERSION = '0.2.0';

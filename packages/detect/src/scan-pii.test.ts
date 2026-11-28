@@ -89,7 +89,7 @@ describe('strip with a real ruleset', () => {
   const ruleset = loadRuleset({
     schemaVersion: 1,
     rulesetVersion: '1.0.0',
-    engineRange: '^0.1.0',
+    engineRange: '^0.2.0',
     locales: ['en'],
     rules: [
       {
@@ -134,7 +134,7 @@ describe('what the tier-2 judge is shown (maskedText)', () => {
   const ruleset = loadRuleset({
     schemaVersion: 1,
     rulesetVersion: '1.0.0',
-    engineRange: '^0.1.0',
+    engineRange: '^0.2.0',
     locales: ['en'],
     rules: [
       {
@@ -192,7 +192,7 @@ describe('scanContent with the health profile', () => {
   const rulesetWithPii = loadRuleset({
     schemaVersion: 1,
     rulesetVersion: '1.0.0',
-    engineRange: '^0.1.0',
+    engineRange: '^0.2.0',
     locales: ['en'],
     rules: [
       {

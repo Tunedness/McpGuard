@@ -7,7 +7,7 @@ import { DETECT_VERSION } from '@tunedness/mcpguard-detect';
 import { PROXY_VERSION } from '@tunedness/mcpguard-proxy';
 
 /** Version of the `mcpguard` command line tool. */
-export const CLI_VERSION = '0.1.1';
+export const CLI_VERSION = '0.2.0';
 
 /** What `mcpguard --version` prints. */
 export function versionBanner(): string {

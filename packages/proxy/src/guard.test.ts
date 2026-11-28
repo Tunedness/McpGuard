@@ -19,7 +19,7 @@ import {
 const ruleset = loadRuleset({
   schemaVersion: 1,
   rulesetVersion: '1.0.0',
-  engineRange: '^0.1.0',
+  engineRange: '^0.2.0',
   locales: ['en'],
   rules: [
     {

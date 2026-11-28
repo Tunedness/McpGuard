@@ -1,6 +1,6 @@
 {
   "name": "@tunedness/mcpguard-core",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Pure decision engine for McpGuard: policy, access control, manifest pinning and the hash-chained audit record. No I/O, no protocol.",
   "license": "Apache-2.0",
   "repository": {
