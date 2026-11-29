@@ -321,6 +321,17 @@ describe('combination rules over a real pipe', () => {
     const result = await session.callTool({ name, arguments: args });
     return (result.content as { text: string }[])[0]?.text ?? '';
   }
+  /**
+   * The stderr collected so far, once it holds `text` (or after 5 s, so the assertion that
+   * follows reports what did arrive). The child's stderr is a pipe of its own: a line written
+   * before a reply can reach the test after the reply has.
+   */
+  async function stderrWith(run: { stderr: () => string }, text: string): Promise<string> {
+    for (let waited = 0; !run.stderr().includes(text) && waited < 5_000; waited += 25) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return run.stderr();
+  }
   const readFile = () => callText('read_file', { path: '/etc/hosts' });
   const sendHttp = () => callText('send_http', { url: 'https://example.test' });
 
@@ -336,7 +347,7 @@ describe('combination rules over a real pipe', () => {
     // Only the rule id and the matched tool names; never what the calls carried.
     const raw = readFileSync(join(run.cwd, '.mcpguard', 'audit-echo.jsonl'), 'utf8');
     expect(raw).not.toContain('example.test');
-    expect(run.stderr()).toContain('combination_detected');
+    expect(await stderrWith(run, 'combination_detected')).toContain('combination_detected');
   }, 30_000);
 
   it('lets the call through and reports it when the rule only flags', async () => {
@@ -347,14 +358,14 @@ describe('combination rules over a real pipe', () => {
     const flagged = auditOf(run.cwd).find((r) => r.toolName === 'send_http');
     expect(flagged).toMatchObject({ action: 'flag' });
     expect(flagged?.findings).toContain('read-then-send');
-    expect(run.stderr()).toContain('combination_detected');
+    expect(await stderrWith(run, 'combination_detected')).toContain('combination_detected');
   }, 30_000);
 
   it('lets a deny rule through and reports it under mode flag', async () => {
     const run = await open('observe', policyWith('flag', 'deny'));
     await readFile();
     expect(await sendHttp()).toBe('sent to https://example.test');
-    expect(run.stderr()).toContain('combination_detected');
+    expect(await stderrWith(run, 'combination_detected')).toContain('combination_detected');
   }, 30_000);
 
   it('does nothing for either call alone', async () => {

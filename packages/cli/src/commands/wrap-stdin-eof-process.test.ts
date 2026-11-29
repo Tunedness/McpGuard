@@ -183,10 +183,19 @@ async function runWrap(options: {
   /**
    * Instead of the client going away, the operator stops the process: this signal is sent
    * once the last request has been answered (or, with `inFlight`, once the slow server has
-   * a call it has not answered yet), and each one in `followedBy` follows, 20 ms apart.
+   * a call it has not answered yet), and each one in `followedBy` follows, `gapMs` apart.
    */
   signal?: NodeJS.Signals;
   followedBy?: NodeJS.Signals[];
+  /** The pause between one signal and the next; 20 ms unless a test wants a burst. */
+  gapMs?: number;
+  /**
+   * The client closes its end of stdout once its last request has been answered, as a client
+   * that is shutting down does, and only then does the signal come (or, with `endStdinAfter`,
+   * stdin end): wrap's later writes to stdout have nobody to read them.
+   */
+  dropStdout?: boolean;
+  endStdinAfter?: boolean;
   inFlight?: boolean;
 }): Promise<Run> {
   const hook = preload(options.cwd, { stubborn: options.stubborn === true });
@@ -222,7 +231,7 @@ async function runWrap(options: {
   // One write per frame, so the client's end of stdin can fall anywhere after.
   for (const line of options.input) child.stdin.write(line);
   if (options.closeStdin) child.stdin.end();
-  if (options.signal !== undefined) {
+  if (options.signal !== undefined || options.dropStdout === true) {
     // Either the call is answered, so the child is up and the record is on disk, or the
     // call has reached the slow server and is still unanswered: the signal lands on a
     // session that has something to settle.
@@ -238,11 +247,15 @@ async function runWrap(options: {
       throw new Error(`the call never got where the signal was to be sent\nstderr: ${stderr}`);
     }
   }
+  if (options.dropStdout === true) {
+    child.stdout.destroy();
+    if (options.endStdinAfter === true) child.stdin.end();
+  }
   const startedAt = Date.now();
   if (options.signal !== undefined) {
     child.kill(options.signal);
     for (const next of options.followedBy ?? []) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, options.gapMs ?? 20));
       child.kill(next);
     }
   }
@@ -566,6 +579,66 @@ describe('wrap when the operator stops it with a signal', () => {
     // Not `signal: SIGINT`: the process left by itself, after its child.
     expect(run.elapsedMs).toBeLessThan(1_500);
     settled(cwd, run);
+  }, 40_000);
+
+  it('a burst of signals of both kinds never finds wrap without a handler', async () => {
+    const cwd = scenario('signal-burst');
+    // Forty signals a millisecond or so apart, which keep coming while wrap leaves: they land
+    // on a process that is mid-stop and then on one that has done everything and is on its way
+    // out. The default for a signal (to end the process by that signal, not with the exit code
+    // wrap returned) must not be in force at any instant of that, not while a listener is
+    // being replaced and not while the process is torn down.
+    const burst = Array.from(
+      { length: 40 },
+      (_, index): NodeJS.Signals => (index % 2 === 0 ? 'SIGINT' : 'SIGTERM'),
+    );
+    const run = await runWrap({
+      cwd,
+      server: ECHO,
+      input: messages('legacy'),
+      closeStdin: false,
+      stubborn: true,
+      signal: 'SIGINT',
+      followedBy: burst,
+      gapMs: 1,
+    });
+
+    settled(cwd, run);
+  }, 40_000);
+
+  it('a client that has closed its end of stdout does not turn the stop into a failure', async () => {
+    const cwd = scenario('signal-stdout-gone');
+    const run = await runWrap({
+      cwd,
+      server: ECHO,
+      input: messages('legacy'),
+      closeStdin: false,
+      stubborn: true,
+      signal: 'SIGTERM',
+      followedBy: ['SIGTERM'],
+      dropStdout: true,
+    });
+
+    expect(run.stderr).not.toContain('EPIPE');
+    settled(cwd, run);
+  }, 40_000);
+
+  it('a client that has closed its end of stdout and then stdin leaves with exit 0', async () => {
+    const cwd = scenario('eof-stdout-gone');
+    const run = await runWrap({
+      cwd,
+      server: ECHO,
+      input: messages('legacy'),
+      closeStdin: false,
+      dropStdout: true,
+      endStdinAfter: true,
+    });
+
+    expect(run.stderr).not.toContain('EPIPE');
+    expect(run.code).toBe(0);
+    expect(run.signal).toBeNull();
+    expect(run.childPid).toBeDefined();
+    expect(alive(run.childPid as number)).toBe(false);
   }, 40_000);
 
   it('a second signal during a call that will not be answered kills the child and ends the wait for it', async () => {
